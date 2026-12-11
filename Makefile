@@ -1,10 +1,19 @@
 # slx on FreeBSD (the VM). The PS5 build will use the payload SDK instead.
-# fake_pulse.c (src/fakepulse) is built in: dlopen("libpulse.so.0") resolves to it.
+# fake_pulse.c (fakepulse/) is built in: dlopen("libpulse.so.0") resolves to it.
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
-SR_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
-PULSE ?= ../../src/fakepulse/fake_pulse.c
+SLX_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
+PULSE ?= fakepulse/fake_pulse.c
 SRC = slx.c shims.c shims_core.c shims_sys.c shims_dl.c tramp.S ctx.S
+TESTBIN = tests/fakepulse/flush_test tests/fakepulse/teardown_test
 slx: $(SRC) slx.h shims.h $(PULSE)
-	$(CC) $(CFLAGS) -I. -Iinclude -DSLX_BUILTIN -DSR_VERSION="\"$(SR_VERSION)\"" -o $@ $(SRC) $(PULSE) -Wl,-E -lpthread -lm
+	$(CC) $(CFLAGS) -I. -Iinclude -DSLX_BUILTIN -DSLX_VERSION="\"$(SLX_VERSION)\"" -o $@ $(SRC) $(PULSE) -Wl,-E -lpthread -lm
+tests/fakepulse/flush_test: tests/fakepulse/flush_test.c $(PULSE)
+	$(CC) $(CFLAGS) -o $@ tests/fakepulse/flush_test.c $(PULSE) -lpthread -lm
+tests/fakepulse/teardown_test: tests/fakepulse/teardown_test.c $(PULSE)
+	$(CC) $(CFLAGS) -o $@ tests/fakepulse/teardown_test.c $(PULSE) -lpthread -lm
+test: $(TESTBIN)
+	./tests/fakepulse/flush_test
+	./tests/fakepulse/teardown_test
 clean:
-	rm -f slx
+	rm -f slx $(TESTBIN)
+.PHONY: test clean

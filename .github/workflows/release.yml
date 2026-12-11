@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install PS5 build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 lld-18 nasm libpulse-dev unzip
+
+      - name: Run host tests
+        run: make test
+
+      - name: Verify and unpack PS5 Payload SDK v0.50
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip \
+            --output ps5-payload-sdk.zip
+          echo '2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  ps5-payload-sdk.zip' | sha256sum --check
+          unzip -q ps5-payload-sdk.zip
+          test -x ps5-payload-sdk/bin/prospero-clang
+          echo "PS5_PAYLOAD_SDK=$PWD/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Build and checksum PS5 payload
+        env:
+          LLVM_CONFIG: /usr/bin/llvm-config-18
+        run: |
+          ./build-ps5.sh
+          mkdir -p release
+          cp dist/slx.elf release/
+          cd release
+          sha256sum slx.elf > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ps5-payload
+          path: release/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ps5-payload
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            slx.elf SHA256SUMS

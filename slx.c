@@ -34,12 +34,12 @@
 
 #include "slx.h"
 #ifdef SLX_PS5
-#include "../../src/platform/ps5_dns.h"
+#include "platform/ps5_dns.h"
 #endif
 #include "shims.h"
 
-#ifndef SR_VERSION
-#define SR_VERSION "unknown"
+#ifndef SLX_VERSION
+#define SLX_VERSION "unknown"
 #endif
 
 /* ------------------------------------------------------------------ logging */
@@ -621,7 +621,7 @@ int main(int argc, char** argv) {
   slx_verbose = getenv("SLX_VERBOSE") != NULL;
   if (getenv("SLX_SLOWCALLS")) g_slow_ns = (int64_t)(atof(getenv("SLX_SLOWCALLS")) * 1e6);
   if (getenv("SLX_TRACE")) g_trace = fopen(getenv("SLX_TRACE"), "w");
-  slx_log("slx %s", SR_VERSION);
+  slx_log("slx %s", SLX_VERSION);
 #ifdef SLX_PS5
   { /* no SLX_DNS (or "auto"): the console's own DNS server */
     const char* d = getenv("SLX_DNS");

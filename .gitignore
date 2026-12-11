@@ -1,0 +1,6 @@
+dist/
+.env.agent
+.env.local
+/tests/fakepulse/flush_test
+/tests/fakepulse/teardown_test
+/slx
