@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # slx on FreeBSD (the VM). The PS5 build will use the payload SDK instead.
 # fake_pulse.c (fakepulse/) is built in: dlopen("libpulse.so.0") resolves to it.
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter

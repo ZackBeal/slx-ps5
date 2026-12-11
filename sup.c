@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* slx-sup.elf: start slx.elf on the PS5 and get Soloist past its one raw Linux
  * system call. Soloist's own code issues mmap with Linux numbering (rax=9) at
  * startup; on the PS5 kernel 9 is link(). We stop the loader at system-call entry

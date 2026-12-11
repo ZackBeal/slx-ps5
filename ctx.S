@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 ZackBeal */
 /* getcontext / swapcontext / setcontext for the guest, run directly on the guest
  * side (no %fs switch): they swap stacks, which the import side stack can't follow.
  * We keep our own register layout inside the Linux ucontext_t, after uc_stack

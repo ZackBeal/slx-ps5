@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* slx: run an unmodified Linux x86-64 program (Spotify Soloist) on FreeBSD/PS5.
  *
  * Loads the ELF itself, gives every guest thread a glibc-layout TCB in %fs, and

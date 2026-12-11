@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* slx batch 1: syscall(), threads, sysconf/clock ids, ctype tables, libatomic,
  * stdio + _FORTIFY_SOURCE variants. Linux constants come from the kernel/glibc
  * ABI (stable); host constants from the host headers. */

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* fake libpipewire-0.3.so.0: reports PipeWire as unavailable so a client that
  * prefers PipeWire takes its PulseAudio path (our fake_pulse.c). Every entry point
  * a client may resolve exists; constructors return NULL, everything else fails. */

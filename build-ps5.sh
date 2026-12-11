@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 ZackBeal
 # Builds slx.elf (loader) and slx-sup.elf (startup supervisor, embeds slx.elf) with
 # the pinned PS5 payload SDK. Output: dist/ (override with OUT=...). PulseAudio headers are only
 # needed for types (copied from the host's /usr/include/pulse into PULSE_INC).

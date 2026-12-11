@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 ZackBeal */
 /* slx: switching between the guest (Soloist, Linux TCB in %fs) and the host
  * (FreeBSD or PS5 libc, its own TCB in %fs). rdfsbase/wrfsbase are disabled on
  * the PS5, so %fs changes through sysarch(AMD64_SET_FSBASE) (~1 us).

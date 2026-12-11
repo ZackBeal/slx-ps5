@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* fake libpulse.so.0: just enough of the PulseAudio client API (threaded mainloop,
  * context, one playback stream) for Spotify Soloist to play into, without a sound
  * server. Audio is converted to s16le stereo 48 kHz and written to a pipe/file

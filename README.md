@@ -131,5 +131,5 @@ make slx   # ./slx /path/to/a-linux-program [args...]
 
 ## License
 
-GPL-3.0-or-later; see `LICENSE`. Third-party components are listed in
+Copyright (C) 2026 ZackBeal. GPL-3.0-or-later; see `LICENSE`. Developed with AI assistance. Third-party components are listed in
 `THIRD_PARTY.md`.

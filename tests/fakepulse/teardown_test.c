@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* Regression: Soloist releases audio after a long pause by unreffing the context
  * before the stream (crashed slx on the PS5, 2026-12-08). Run under ASan. */
 #include <pulse/context.h>

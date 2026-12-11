@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* slx shims: what each imported glibc symbol becomes on the host.
  *
  *  1. explicit shims (this file): anything whose ABI differs from FreeBSD/PS5

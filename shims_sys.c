@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* slx batch 2: files, sockets, epoll/eventfd/timerfd, signals, dl*, process. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>

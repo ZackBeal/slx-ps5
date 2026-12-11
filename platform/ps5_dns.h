@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 // The console's DNS server from its own network settings (libSceNetCtl), as a dotted IPv4
 // string. Payloads have no /etc/resolv.conf; this spares users typing their router's address.

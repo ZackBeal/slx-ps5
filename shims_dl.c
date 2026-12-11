@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* slx batch 3: dynamic loading (our fake libpulse/libpipewire), unwinding support,
  * ucontext, and the last plain passthroughs that need no conversion. */
 #define _GNU_SOURCE

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 #pragma once
 #include <stddef.h>
 typedef struct { const char* name; void* fn; } slx_shim;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 ZackBeal
 /* Fake libpulse -> radio framing: pa_stream_flush (Soloist on a skip / seek) reaches the radio as
  * a FLUSH frame (type 4) right before the next audio, never in the middle of a PCM frame; the
  * reused output buffer grows for a big write. Part of ctest when the PulseAudio headers are
