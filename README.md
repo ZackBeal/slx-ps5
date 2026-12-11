@@ -20,8 +20,8 @@ so slx gives it a fake sound server instead.
   with a glibc-layout `%fs` base; host calls switch to the host's.
 - **Built-in fake libpulse** (`fakepulse/fake_pulse.c`): enough of the
   PulseAudio threaded-mainloop/context/playback-stream API for Soloist to
-  play into, with no sound server. `dlopen("libpulse.so.0")` (and
-  `libpipewire`) resolve to the built-in implementation. Audio is resampled
+  play into, with no sound server. `dlopen("libpulse.so.0")` resolves
+  to the built-in implementation (`libpipewire` is not provided). Audio is resampled
   to s16le stereo 48 kHz and paced like a real sound card, then sent out
   over a socket or to a file (see "Audio stream format" below).
 - **DNS**: payloads have no `/etc/resolv.conf`. On the PS5, configuration
