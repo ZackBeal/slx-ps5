@@ -33,7 +33,14 @@
 #endif
 
 #include "slx.h"
+#ifdef SLX_PS5
+#include "../../src/platform/ps5_dns.h"
+#endif
 #include "shims.h"
+
+#ifndef SR_VERSION
+#define SR_VERSION "unknown"
+#endif
 
 /* ------------------------------------------------------------------ logging */
 int slx_verbose;
@@ -527,6 +534,32 @@ static char** read_conf(int* argc_out) {
   *argc_out = ac;
   return av[1] ? av : 0;
 }
+/* One-shot key setup: SLX_DIR/api-key.txt (the user's Soloist API key) -> `soloist
+ * setup-api-key [--data-dir <the conf's>]` with the file as standard input; Soloist saves the
+ * key in its data dir and exits. The file is removed as soon as it is open, so the key isn't
+ * left lying around (a failed setup means uploading it again; Soloist's answer is in the log). */
+static void api_key_setup(int* argc, char*** argv) {
+  int fd = open(SLX_DIR "/api-key.txt", O_RDONLY);
+  if (fd < 0) return;
+  unlink(SLX_DIR "/api-key.txt");
+  dup2(fd, 0);
+  close(fd);
+  char** in = *argv;
+  const char* dataDir = 0;
+  for (int i = 2; i + 1 < *argc; ++i)
+    if (!strcmp(in[i], "--data-dir") || !strcmp(in[i], "-D")) dataDir = in[i + 1];
+  static char* av[8];
+  int ac = 0;
+  av[ac++] = in[0];
+  av[ac++] = in[1];
+  av[ac++] = "setup-api-key";
+  if (dataDir) av[ac++] = "--data-dir", av[ac++] = (char*)dataDir;
+  av[ac] = 0;
+  *argc = ac;
+  *argv = av;
+  slx_log("api-key.txt found (now removed): running setup-api-key%s%s, then exiting", dataDir ? " --data-dir " : "",
+          dataDir ? dataDir : "");
+}
 static void* quit_watcher(void* arg) {
   (void)arg;
   unlink(SLX_DIR "/quit");
@@ -564,6 +597,7 @@ int main(int argc, char** argv) {
     char** av = read_conf(&argc);
     if (!av) return 2;
     argv = av;
+    api_key_setup(&argc, &argv);
   }
   snprintf(g_self_dir, sizeof g_self_dir, "%s", SLX_DIR);
   start_quit_watcher(); /* touch SLX_DIR/quit (e.g. over FTP) to stop */
@@ -587,6 +621,22 @@ int main(int argc, char** argv) {
   slx_verbose = getenv("SLX_VERBOSE") != NULL;
   if (getenv("SLX_SLOWCALLS")) g_slow_ns = (int64_t)(atof(getenv("SLX_SLOWCALLS")) * 1e6);
   if (getenv("SLX_TRACE")) g_trace = fopen(getenv("SLX_TRACE"), "w");
+  slx_log("slx %s", SR_VERSION);
+#ifdef SLX_PS5
+  { /* no SLX_DNS (or "auto"): the console's own DNS server */
+    const char* d = getenv("SLX_DNS");
+    if (!d || !*d || !strcmp(d, "auto")) {
+      char ip[16];
+      if (sr_console_dns(ip)) {
+        setenv("SLX_DNS", ip, 1);
+        slx_log("dns: %s (from the console's network settings)", ip);
+      } else {
+        unsetenv("SLX_DNS");
+        slx_log("dns: none in the console's network settings: set env=SLX_DNS=<router> in slx.conf");
+      }
+    }
+  }
+#endif
   load_image(argv[1]);
   build_stubs();
   relocate();
