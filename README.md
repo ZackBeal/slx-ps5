@@ -62,6 +62,28 @@ Environment variables used by slx and the fake libpulse include `SLX_DNS`,
 `SLX_CA_BUNDLE`, `SLX_VERBOSE`, `SR_PULSE_OUT` and `SR_PULSE_LOG=1` (log
 every fake-libpulse call to stderr). Set them with `env=` lines.
 
+### Bounded tracing (development candidate)
+
+`env=SLX_TRACE=/data/soloist/trace.txt` enables an in-memory import trace and
+the crash handler. Entries and returns do no formatting or file I/O. The file
+initially contains an import-ID dictionary; a caught fatal signal or clean
+exit writes the recent records. A forced kill or power loss cannot dump memory.
+
+Each thread retains 256 events, with 128 lifetime thread slots (about 2 MiB).
+Retired slots remain readable; exhaustion is marked `thread_pool_exhausted`.
+`kind=1` means entry (`value` is the caller's return address), `kind=2` return
+(`value` is the import's return value). Sequences order events within a thread,
+not across threads. A dump finishes with `TRACE1 end`; missing events may have
+wrapped or been interrupted. The first output descriptor stays open for the
+process lifetime; later path changes are rejected. Internal tracing windows
+cannot replace an already active startup trace.
+If a crash interrupts an existing dump, it uses the separately reserved
+`trace.txt.emergency` file instead of waiting or mixing records. Collect that
+file too if nonempty. Configuration requires both output files to open.
+
+Host tests cover the production hooks and recorder. PS5 signal delivery and
+Spotify startup/playback with this implementation still require live testing.
+
 ## Files under `/data/soloist`
 
 | File | Purpose |
@@ -108,8 +130,9 @@ Host tests (need PulseAudio headers, e.g. the `libpulse-dev` package):
 make test
 ```
 
-This builds and runs `tests/fakepulse/flush_test.c` and
-`tests/fakepulse/teardown_test.c` against `fakepulse/fake_pulse.c`.
+This runs fakepulse flush/teardown tests and `tests/trace_test.c`, which links
+the production call hooks, trace session and ring. The trace harness supplies
+host TLS/errno translation stubs; it does not emulate PS5 FS switching.
 
 PS5 payloads (`dist/slx.elf` and `dist/slx-sup.elf`). Needs the PS5 payload
 SDK (set `PS5_PAYLOAD_SDK`, or put it in a git-ignored `.env.local`) and

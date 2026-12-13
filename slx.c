@@ -35,6 +35,7 @@
 #endif
 
 #include "slx.h"
+#include "trace_session.h"
 #ifdef SLX_PS5
 #include "platform/ps5_dns.h"
 #endif
@@ -306,6 +307,7 @@ slx_tcb* slx_tcb_from_fsbase(uint64_t fsbase) {
   return 0;
 }
 void slx_free_tcb(slx_tcb* t) {
+  trace_session_retire(t->trace);
   for (int i = 0; i < MAX_TCBS; ++i)
     if (g_tcbs[i] == t) g_tcbs[i] = 0;
   if (t_cur == t) t_cur = 0;
@@ -334,6 +336,7 @@ slx_tcb* slx_new_tcb(void) {
   arc4random_buf(&t->pointer_guard, sizeof t->pointer_guard);
   t->host_fs = slx_host_fsbase();
   t->block = blk;
+  t->trace = trace_session_register();
   t_cur = t;
   for (int i = 0; i < MAX_TCBS; ++i) {
     slx_tcb* z = 0;
@@ -342,81 +345,16 @@ slx_tcb* slx_new_tcb(void) {
   return t;
 }
 
-static int64_t g_slow_ns = -1;
-static uint64_t now_ns(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-/* Trace writes use a raw fd + write(2), not FILE* / fprintf. Two reasons:
- * (1) issue #1 showed trace.txt empty after a crash because slx_post_call is
- *     the only place that wrote and the fatal import never returned. Writing
- *     from slx_pre_call too must stay cheap so we do not break the thing
- *     being diagnosed (Spotify Connect mDNS responder is timing-sensitive;
- *     fprintf + a shared mutex measurably slows Soloist to where the device
- *     disappears from phones). write(2) of a <PIPE_BUF payload on a regular
- *     file is atomic across threads on Linux/FreeBSD, so no mutex is needed.
- * (2) write() is unbuffered, so nothing is lost at _exit or SIG_DFL re-raise. */
-static int g_trace_fd = -1;
-/* write-with-retry so EINTR / short writes do not silently truncate a trace
- * line; errno is preserved by the caller (slx_pre_call / slx_post_call). */
-static void trace_line(const char* s, int n) {
-  if (g_trace_fd < 0) return;
-  while (n > 0) {
-    const ssize_t w = write(g_trace_fd, s, (size_t)n);
-    if (w < 0) { if (errno == EINTR) continue; return; }
-    if (w == 0) return;
-    s += w; n -= (int)w;
+int slx_trace_to(const char* path) {
+  int saved = errno;
+  int error = trace_session_open(path);
+  if (!error && path && t_cur && !t_cur->trace) {
+    t_cur->trace = trace_session_register();
+    error = trace_session_names(slx_import_name, (unsigned)g_nimports);
   }
-}
-/* snprintf the format body (no \n), truncate to leave room for "\n", append it.
- * Guarantees every emitted record ends on a newline, even when a long import
- * name would have filled the buffer and dropped the terminator. */
-static int format_trace(char* buf, int cap, const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  int n = vsnprintf(buf, (size_t)(cap - 1), fmt, ap);
-  va_end(ap);
-  if (n < 0) return 0;
-  if (n > cap - 2) n = cap - 2;
-  buf[n++] = '\n';
-  return n;
-}
-void slx_pre_call(void) {
-  slx_tcb* t = t_cur;
-  if (g_slow_ns > 0) t->call_start_ns = now_ns();
-  errno = slx_errno_to_host(t->guest_errno);
-  /* Trace writes live in slx_post_call only. Soloist calls ~1M imports during
-   * init, so writing on every pre_call AND post_call doubles the syscall load
-   * and stalls the Spotify Connect mDNS responder enough for the device to
-   * disappear from phones (live test, 2026-12-12). post_call alone still
-   * records the trail up to a crash site; the specific faulting import is
-   * named by slx.log's CRASH report (last-import + side[] frames). */
-}
-void slx_trace_to(const char* path) {
-  if (g_trace_fd >= 0) { close(g_trace_fd); g_trace_fd = -1; }
-  if (path) g_trace_fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-}
-slx_tcb* slx_post_call(uint64_t rax) {
-  slx_tcb* t = t_cur;
-  const int e = errno;
-  t->guest_errno = slx_errno_to_linux(e);
-  if (g_slow_ns > 0 && t->call_start_ns) {
-    const uint64_t d = now_ns() - t->call_start_ns;
-    if ((int64_t)d > g_slow_ns)
-      slx_log("slow call: %s took %.1f ms (thread tcb %p)", t->idx < SLX_MAX_IMPORTS && slx_import_name[t->idx] ? slx_import_name[t->idx] : "?",
-              d / 1e6, (void*)t);
-    errno = e;
-  }
-  if (g_trace_fd >= 0) {
-    char buf[160];
-    const int n = format_trace(buf, sizeof buf, "%p %s -> 0x%llx errno %d", (void*)t,
-                               t->idx < SLX_MAX_IMPORTS && slx_import_name[t->idx] ? slx_import_name[t->idx] : "?",
-                               (unsigned long long)rax, t->guest_errno);
-    trace_line(buf, n);
-    errno = e;
-  }
-  return t;
+  if (error) slx_log("trace configuration failed (errno %d)", error);
+  errno = saved;
+  return error;
 }
 
 /* Address of a symbol the guest exports (from its .dynsym), or NULL. */
@@ -435,54 +373,56 @@ void* slx_guest_sym(const char* name) {
 
 /* ------------------------------------------------------------------ crash report */
 static slx_tcb* g_crash_tcb; /* set by crash_handler: the guest TCB that was active, if any */
+static char* cr_str(char* p, const char* s) { while (*s) *p++ = *s++; return p; }
+static char* cr_hex(char* p, uint64_t v) {
+  for (int i = 15; i >= 0; --i) { unsigned d = (v >> (i * 4)) & 0xf; *p++ = (char)(d < 10 ? '0' + d : 'a' + (d - 10)); }
+  return p;
+}
+static char* cr_dec(char* p, int v) {
+  if (v < 0) { *p++ = '-'; v = -v; }
+  char tmp[11]; int n = 0;
+  do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+  while (n) *p++ = tmp[--n];
+  return p;
+}
 void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
-  /* Record the kernel-provided sig/si/uc pointers immediately, before any other
-   * work can corrupt them. Also flush so this line is on disk even if a later
-   * step in the report faults. */
-  slx_log("CRASH enter sig=%d si=%p uc=%p", sig, (void*)si, ucv);
-  fflush(stderr);
+  /* Signal-safe: bounded in-memory trace to its reserved fd first, then ONE
+   * raw-write summary line to stderr (slx.log), then unlink + _exit. We do not
+   * use fprintf/snprintf/dladdr or walk the faulting stack: the previous
+   * stdio-based report hung mid-call on PS5 when the kernel delivers sig=0
+   * (seen live 2026-12-13 and in issue #1 reporter logs), after which the
+   * faulting instruction re-executed forever and the console needed a reboot.
+   * The register values here come straight from uc->uc_mcontext via plain
+   * stores into a stack buffer; the nested-call history, caller RAs and errno
+   * are already in trace.txt from trace_session_crash. */
+  (void)trace_session_crash(sig, si ? (uintptr_t)si->si_addr : 0, (uintptr_t)ucv);
   ucontext_t* uc = ucv;
-  const uint64_t rip = uc ? (uint64_t)uc->uc_mcontext.mc_rip : 0, rsp = uc ? (uint64_t)uc->uc_mcontext.mc_rsp : 0;
-  slx_tcb* t = g_crash_tcb;
-  const int in_guest = rip >= (uint64_t)(uintptr_t)g_img.base && rip < (uint64_t)(uintptr_t)g_img.base + g_img.span;
-  char where[96];
-  if (in_guest) snprintf(where, sizeof where, "soloist+0x%llx", (unsigned long long)(rip - (uint64_t)(uintptr_t)g_img.base));
-  else {
-    Dl_info di;
-    if (dladdr((void*)rip, &di) && di.dli_sname) snprintf(where, sizeof where, "%s+0x%llx", di.dli_sname, (unsigned long long)(rip - (uint64_t)(uintptr_t)di.dli_saddr));
-    else snprintf(where, sizeof where, "host %p", (void*)rip);
-  }
-  slx_log("CRASH signal %d addr %p at %s, rsp %p, %%fs %s", sig, si ? si->si_addr : 0, where, (void*)rsp,
-          t ? "guest TCB" : "host");
-  slx_tcb* g = t ? t : slx_cur();
-  if (g && g->idx < SLX_MAX_IMPORTS) slx_log("  last import on this thread: %s (side-stack depth %llu)",
-                                             slx_import_name[g->idx] ? slx_import_name[g->idx] : "?", (unsigned long long)g->depth);
-  if (g) {
-    const uint64_t d = g->depth > SLX_SIDE_STACK ? SLX_SIDE_STACK : g->depth;
-    for (uint64_t i = 0; i < d; ++i) {
-      const uint64_t ra = g->side[i];
-      const uint64_t base = (uint64_t)(uintptr_t)g_img.base;
-      if (ra >= base && ra < base + g_img.span)
-        slx_log("  side[%llu] -> soloist+0x%llx", (unsigned long long)i, (unsigned long long)(ra - base));
-      else
-        slx_log("  side[%llu] -> host %p", (unsigned long long)i, (void*)ra);
-    }
-  }
-  if (uc) {
-    const uint64_t* sp = (const uint64_t*)rsp;
-    for (int i = 0; i < 24; ++i) {
-      const uint64_t v = sp[i];
-      if (v >= (uint64_t)(uintptr_t)g_img.base && v < (uint64_t)(uintptr_t)g_img.base + g_img.span)
-        slx_log("  stack[%d] -> soloist+0x%llx", i, (unsigned long long)(v - (uint64_t)(uintptr_t)g_img.base));
-    }
-    slx_log("  rax %llx rbx %llx rcx %llx rdx %llx rdi %llx rsi %llx", (unsigned long long)uc->uc_mcontext.mc_rax,
-            (unsigned long long)uc->uc_mcontext.mc_rbx, (unsigned long long)uc->uc_mcontext.mc_rcx,
-            (unsigned long long)uc->uc_mcontext.mc_rdx, (unsigned long long)uc->uc_mcontext.mc_rdi,
-            (unsigned long long)uc->uc_mcontext.mc_rsi);
-  }
-  fflush(stderr);
-  /* g_trace_fd writes are unbuffered (write(2) direct to kernel), nothing to flush. */
-  signal(sig, SIG_DFL);
+  char buf[256], *p = buf;
+  p = cr_str(p, "[slx] CRASH sig=");
+  p = cr_dec(p, sig);
+  p = cr_str(p, " addr=0x");
+  p = cr_hex(p, si ? (uint64_t)(uintptr_t)si->si_addr : 0);
+  p = cr_str(p, " rip=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rip : 0);
+  p = cr_str(p, " rsp=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rsp : 0);
+  p = cr_str(p, " rax=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rax : 0);
+  p = cr_str(p, " rbx=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rbx : 0);
+  p = cr_str(p, " rcx=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rcx : 0);
+  p = cr_str(p, " rdx=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rdx : 0);
+  p = cr_str(p, " rdi=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rdi : 0);
+  p = cr_str(p, " rsi=0x");
+  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rsi : 0);
+  p = cr_str(p, " fs=");
+  p = cr_str(p, g_crash_tcb ? "guest\n" : "host\n");
+  (void)!write(STDERR_FILENO, buf, (size_t)(p - buf));
+  unlink("/data/soloist/slx.pid");
+  _exit(128 + (sig > 0 ? sig : 11 /* SIGSEGV */));
 }
 uint64_t slx_raw_get_fs(void) {
   uint64_t b = 0;
@@ -552,6 +492,7 @@ static void start_guest(int argc, char** argv) {
 static char g_self_dir[1024];
 const char* slx_self_dir(void) { return g_self_dir; }
 void slx_on_clean_exit(void) {
+  (void)trace_session_dump();
 #ifdef SLX_PS5
   unlink("/data/soloist/slx.pid"); /* a watchdog restarts us only if this outlives the process */
 #endif
@@ -628,6 +569,7 @@ static void* quit_watcher(void* arg) {
       unlink(SLX_DIR "/quit");
       unlink(SLX_DIR "/slx.pid");
       slx_log("quit file seen: stopping");
+      (void)trace_session_dump(); /* flush in-memory records on clean exit */
       _exit(0);
     }
   }
@@ -678,8 +620,13 @@ int main(int argc, char** argv) {
     return 2;
   }
   slx_verbose = getenv("SLX_VERBOSE") != NULL;
-  if (getenv("SLX_SLOWCALLS")) g_slow_ns = (int64_t)(atof(getenv("SLX_SLOWCALLS")) * 1e6);
+  if (getenv("SLX_SLOWCALLS")) slx_slow_ns = (int64_t)(atof(getenv("SLX_SLOWCALLS")) * 1e6);
   if (getenv("SLX_TRACE")) slx_trace_to(getenv("SLX_TRACE"));
+#ifdef SLX_PS5
+  if (getenv("SLX_CRASH_HANDLER") || getenv("SLX_TRACE")) install_crash_handlers();
+#else
+  install_crash_handlers();
+#endif
   slx_log("slx %s", SLX_VERSION);
 #ifdef SLX_PS5
   { /* no SLX_DNS (or "auto"): the console's own DNS server */
@@ -699,6 +646,10 @@ int main(int argc, char** argv) {
   load_image(argv[1]);
   build_stubs();
   relocate();
+  {
+    int error = trace_session_names(slx_import_name, (unsigned)g_nimports);
+    if (error) slx_log("trace import dictionary failed (errno %d)", error);
+  }
   protect_segments();
 #ifdef SLX_PS5
   if (getenv("SLX_BENCH")) { /* cost of the per-call pieces on this console */
@@ -780,9 +731,6 @@ int main(int argc, char** argv) {
     }
     slx_log("bench: write() to /dev/null %.3f ms", ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / 50 / 1e6);
   }
-  if (getenv("SLX_CRASH_HANDLER")) install_crash_handlers(); /* the PS5 kernel's own report is more accurate */
-#else
-  install_crash_handlers();
 #endif
 #ifdef SLX_PS5
   if (g_supervised) wait_for_supervisor();

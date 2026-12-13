@@ -4,13 +4,13 @@
 #include <elf.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "slx_limits.h"
 
 #ifndef R_X86_64_JUMP_SLOT
 #define R_X86_64_JUMP_SLOT 7 /* FreeBSD spells it R_X86_64_JMP_SLOT */
 #endif
 
 #define SLX_MAX_IMPORTS 1024
-#define SLX_SIDE_STACK 192
 
 /* Guest TCB. Offsets must match tramp.S (T_HOSTFS 0x800 ...). */
 typedef struct slx_tcb {
@@ -29,6 +29,7 @@ typedef struct slx_tcb {
   uint64_t side[SLX_SIDE_STACK]; /* 0x820 */
   void* block;               /* allocation start (TLS block lies below the TCB) */
   uint64_t call_start_ns;    /* SLX_SLOWCALLS timing */
+  struct trace_thread* trace; /* stable process-lifetime diagnostic storage */
 } slx_tcb;
 _Static_assert(__builtin_offsetof(slx_tcb, host_fs) == 0x800, "tcb layout");
 _Static_assert(__builtin_offsetof(slx_tcb, side) == 0x820, "tcb layout");
@@ -68,7 +69,10 @@ slx_tcb* slx_tcb_from_fsbase(uint64_t fsbase);
 void* slx_stub_for(const char* name, void* host_fn);
 void* slx_find_raw(const char* name);
 void* slx_guest_sym(const char* name);
-void slx_trace_to(const char* path); /* NULL stops */
+int slx_trace_to(const char* path); /* error number; NULL dumps and stops */
+extern int64_t slx_slow_ns;
+void slx_pre_call(void);
+slx_tcb* slx_post_call(uint64_t value);
 const char* slx_self_dir(void); /* directory of the slx executable */
 void slx_on_clean_exit(void);   /* the guest exited normally: drop the PID file */
 uint64_t slx_host_fsbase(void);

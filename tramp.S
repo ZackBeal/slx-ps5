@@ -11,6 +11,7 @@
  *   0x820 side stack of return addresses (SLX_DEPTH entries)
  */
 #define SYS_sysarch 165
+#include "slx_limits.h"
 #define AMD64_SET_FSBASE 129
 #define T_HOSTFS 0x800
 #define T_DEPTH 0x808
@@ -34,6 +35,8 @@ slx_import_entry:
         mov %fs:0, %rax                 /* guest TCB */
         mov %r11, T_IDX(%rax)
         mov T_DEPTH(%rax), %rcx
+        cmp $SLX_SIDE_STACK, %rcx
+        jae .Lbad_side_depth
         mov 64(%rsp), %rdx              /* caller's return address */
         mov %rdx, T_STACK(%rax,%rcx,8)
         inc %rcx
@@ -70,6 +73,10 @@ slx_import_return:
         mov %rax, %rdi                  /* return value, for tracing */
         call slx_post_call              /* returns guest TCB; errno out */
         mov T_DEPTH(%rax), %rcx
+        test %rcx, %rcx
+        jz .Lbad_side_depth
+        cmp $SLX_SIDE_STACK, %rcx
+        ja .Lbad_side_depth
         dec %rcx
         mov %rcx, T_DEPTH(%rax)
         mov T_STACK(%rax,%rcx,8), %rdx
@@ -84,6 +91,11 @@ slx_import_return:
         pop %rdx
         pop %rax
         ret                             /* to the guest caller */
+
+/* Stop before an out-of-bounds side-stack access. SIGILL uses the existing
+ * crash handler whether the failure happened with guest or host FS. */
+.Lbad_side_depth:
+        ud2
 
 /* uint64_t slx_call_guest(void* fn, void* tcb, uint64_t a, b, c, d)
  * Host -> guest: run fn(a, b, c, d) with the guest TCB in %fs, then switch back. */

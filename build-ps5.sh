@@ -20,6 +20,6 @@ SLX_VERSION=$(git -C "$here" describe --tags --always --dirty 2>/dev/null || ech
 [ -n "$SLX_VERSION" ] || SLX_VERSION=unknown
 cd "$here"
 $CC -O2 -Wall -Wno-unused-parameter -I. -I"$inc" -DSLX_BUILTIN -DSLX_PS5 -DSLX_VERSION="\"$SLX_VERSION\"" -o "$out/slx.elf" \
-  slx.c shims.c shims_core.c shims_sys.c shims_dl.c tramp.S ctx.S fakepulse/fake_pulse.c -lkernel -lSceNetCtl
+  slx.c call_hooks.c trace_ring.c trace_session.c shims.c shims_core.c shims_sys.c shims_dl.c tramp.S ctx.S fakepulse/fake_pulse.c -lkernel -lSceNetCtl
 $CC -O2 -Wall -DSLX_ELF_PATH="\"$out/slx.elf\"" -o "$out/slx-sup.elf" sup.c -lkernel
 sha256sum "$out/slx.elf" "$out/slx-sup.elf"

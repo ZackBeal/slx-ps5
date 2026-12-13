@@ -185,9 +185,9 @@ static size_t s_fwrite(const void* p, size_t sz, size_t n, FILE* f) {
         void* st = slx_guest_sym("OSSL_PROVIDER_self_test");
         if (st) slx_log("  self test: %d", (int)slx_call_guest(st, slx_cur(), pr, 0, 0, 0));
       }
-      slx_trace_to("/tmp/fetch.trace");
+      int trace_started = slx_trace_to("/tmp/fetch.trace") == 0;
       slx_log("  EVP_MD_fetch(SHA256) -> %p", (void*)(uintptr_t)slx_call_guest(md, slx_cur(), 0, (uint64_t)(uintptr_t)"SHA256", 0, 0));
-      slx_trace_to(0);
+      if (trace_started) slx_trace_to(0);
       char eb2[256];
       void* get2 = slx_guest_sym("ERR_get_error_all");
       for (int i = 0; get2 && i < 8; ++i) {

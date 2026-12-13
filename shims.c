@@ -161,9 +161,9 @@ static int s___libc_start_main(void* main_fn, int argc, char** argv, void* init,
       slx_call_guest(g_img.init_array[i], t, (uint64_t)argc, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)envp, 0);
   if (getenv("SLX_SSLDEBUG")) {
     void* md = slx_guest_sym("EVP_MD_fetch");
-    slx_trace_to("/tmp/early.trace");
+    int trace_started = slx_trace_to("/tmp/early.trace") == 0;
     if (md) slx_log("early EVP_MD_fetch(SHA256) -> %p", (void*)(uintptr_t)slx_call_guest(md, t, 0, (uint64_t)(uintptr_t)"SHA256", 0, 0));
-    slx_trace_to(0);
+    if (trace_started) slx_trace_to(0);
   }
   slx_log("calling guest main");
   const int rc = (int)slx_call_guest(main_fn, t, (uint64_t)argc, (uint64_t)(uintptr_t)argv, (uint64_t)(uintptr_t)envp, 0);
