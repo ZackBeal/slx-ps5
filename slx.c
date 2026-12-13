@@ -357,6 +357,7 @@ static FILE* g_trace;
 void slx_trace_to(const char* path) {
   if (g_trace) fclose(g_trace);
   g_trace = path ? fopen(path, "w") : 0;
+  if (g_trace) setvbuf(g_trace, NULL, _IOLBF, 0);  /* don't lose the last few lines on crash */
 }
 static pthread_mutex_t g_trace_mx = PTHREAD_MUTEX_INITIALIZER;
 slx_tcb* slx_post_call(uint64_t rax) {
@@ -374,6 +375,7 @@ slx_tcb* slx_post_call(uint64_t rax) {
     pthread_mutex_lock(&g_trace_mx);
     fprintf(g_trace, "%p %s -> 0x%llx errno %d\n", (void*)t, t->idx < SLX_MAX_IMPORTS && slx_import_name[t->idx] ? slx_import_name[t->idx] : "?",
             (unsigned long long)rax, t->guest_errno);
+    fflush(g_trace);
     pthread_mutex_unlock(&g_trace_mx);
     errno = e;
   }
@@ -397,6 +399,12 @@ void* slx_guest_sym(const char* name) {
 /* ------------------------------------------------------------------ crash report */
 static slx_tcb* g_crash_tcb; /* set by crash_handler: the guest TCB that was active, if any */
 void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
+  /* Record the kernel-provided sig/si/uc pointers immediately, before any other
+   * work can corrupt them. Also flush so this line is on disk even if a later
+   * step in the report faults. */
+  slx_log("CRASH enter sig=%d si=%p uc=%p", sig, (void*)si, ucv);
+  fflush(stderr);
+  if (g_trace) fflush(g_trace);
   ucontext_t* uc = ucv;
   const uint64_t rip = uc ? (uint64_t)uc->uc_mcontext.mc_rip : 0, rsp = uc ? (uint64_t)uc->uc_mcontext.mc_rsp : 0;
   slx_tcb* t = g_crash_tcb;
@@ -413,6 +421,17 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
   slx_tcb* g = t ? t : slx_cur();
   if (g && g->idx < SLX_MAX_IMPORTS) slx_log("  last import on this thread: %s (side-stack depth %llu)",
                                              slx_import_name[g->idx] ? slx_import_name[g->idx] : "?", (unsigned long long)g->depth);
+  if (g) {
+    const uint64_t d = g->depth > SLX_SIDE_STACK ? SLX_SIDE_STACK : g->depth;
+    for (uint64_t i = 0; i < d; ++i) {
+      const uint64_t ra = g->side[i];
+      const uint64_t base = (uint64_t)(uintptr_t)g_img.base;
+      if (ra >= base && ra < base + g_img.span)
+        slx_log("  side[%llu] -> soloist+0x%llx", (unsigned long long)i, (unsigned long long)(ra - base));
+      else
+        slx_log("  side[%llu] -> host %p", (unsigned long long)i, (void*)ra);
+    }
+  }
   if (uc) {
     const uint64_t* sp = (const uint64_t*)rsp;
     for (int i = 0; i < 24; ++i) {
@@ -425,6 +444,8 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
             (unsigned long long)uc->uc_mcontext.mc_rdx, (unsigned long long)uc->uc_mcontext.mc_rdi,
             (unsigned long long)uc->uc_mcontext.mc_rsi);
   }
+  fflush(stderr);
+  if (g_trace) fflush(g_trace);
   signal(sig, SIG_DFL);
 }
 uint64_t slx_raw_get_fs(void) {
