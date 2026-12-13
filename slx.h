@@ -80,6 +80,13 @@ uint64_t slx_raw_get_fs(void); /* live %fs base via a direct sysarch call */
 uint64_t slx_call_guest(void* fn, void* tcb, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 uint64_t slx_call_guest5(void* fn, void* tcb, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e);
 
+/* Local equality check so slx-internal lookups don't go through the host libc
+ * strcmp GOT entry. The sign of the difference is never used at the call sites. */
+static inline int slx_streq(const char* a, const char* b) {
+  while (*a && *a == *b) { ++a; ++b; }
+  return (unsigned char)*a == (unsigned char)*b;
+}
+
 /* shims.c */
 void* slx_find_impl(const char* name);
 void* slx_data_symbol(const char* name);

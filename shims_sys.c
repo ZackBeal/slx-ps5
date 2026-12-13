@@ -94,13 +94,13 @@ static const char* fix_path(const char* p) {
   if (!p) return p;
   if (!strncmp(p, "/sys/devices/virtual/dmi/id/", 28) || !strncmp(p, "/sys/class/dmi/id/", 18))
     return dmi_file(strrchr(p, '/') + 1);
-  if (!strcmp(p, "/proc/self/exe")) return g_img.path;
-  if (!strcmp(p, "/etc/ssl/certs/ca-certificates.crt")) return ca_bundle(); /* first path Soloist tries */
+  if (slx_streq(p, "/proc/self/exe")) return g_img.path;
+  if (slx_streq(p, "/etc/ssl/certs/ca-certificates.crt")) return ca_bundle(); /* first path Soloist tries */
   if (!strncmp(p, "/proc/", 6) && slx_verbose) slx_log("guest path %s (no /proc here)", p);
   return p;
 }
 static ssize_t s_readlink(const char* p, char* buf, size_t n) {
-  if (p && !strcmp(p, "/proc/self/exe")) {
+  if (p && slx_streq(p, "/proc/self/exe")) {
     char full[1024];
     const char* src = realpath(g_img.path, full) ? full : g_img.path;
     size_t l = strlen(src);

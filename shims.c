@@ -83,15 +83,17 @@ static int g_daylight;
 extern char** environ;
 
 void* slx_data_symbol(const char* n) {
-  if (!g_stdout) g_stdin = stdin, g_stdout = stdout, g_stderr = stderr;
-  if (!strcmp(n, "stdin")) return &g_stdin;
-  if (!strcmp(n, "stdout")) return &g_stdout;
-  if (!strcmp(n, "stderr")) return &g_stderr;
-  if (!strcmp(n, "environ")) return &environ;
-  if (!strcmp(n, "optarg")) return &g_optarg;
-  if (!strcmp(n, "optind")) return &g_optind;
-  if (!strcmp(n, "tzname")) return tzname;
-  if (!strcmp(n, "daylight")) return &g_daylight;
+  if (!n) return 0;
+  /* Defer stdio deref to the matching branch: the host libc FILE* globals are
+   * dynamically resolved and we don't want to touch them until actually needed. */
+  if (slx_streq(n, "stdin"))    { if (!g_stdin)  g_stdin  = stdin;  return &g_stdin; }
+  if (slx_streq(n, "stdout"))   { if (!g_stdout) g_stdout = stdout; return &g_stdout; }
+  if (slx_streq(n, "stderr"))   { if (!g_stderr) g_stderr = stderr; return &g_stderr; }
+  if (slx_streq(n, "environ"))  return &environ;
+  if (slx_streq(n, "optarg"))   return &g_optarg;
+  if (slx_streq(n, "optind"))   return &g_optind;
+  if (slx_streq(n, "tzname"))   return tzname;
+  if (slx_streq(n, "daylight")) return &g_daylight;
   return 0;
 }
 
@@ -494,17 +496,18 @@ static const char* const k_alias[][2] = {
 };
 
 void* slx_find_impl(const char* name) {
+  if (!name) return 0;
   for (size_t i = 0; i < sizeof k_shims / sizeof k_shims[0]; ++i)
-    if (!strcmp(k_shims[i].name, name)) return k_shims[i].fn;
+    if (slx_streq(k_shims[i].name, name)) return k_shims[i].fn;
   for (size_t i = 0; i < slx_shims_core_count; ++i)
-    if (!strcmp(slx_shims_core[i].name, name)) return slx_shims_core[i].fn;
+    if (slx_streq(slx_shims_core[i].name, name)) return slx_shims_core[i].fn;
   for (size_t i = 0; i < slx_shims_sys_count; ++i)
-    if (!strcmp(slx_shims_sys[i].name, name)) return slx_shims_sys[i].fn;
+    if (slx_streq(slx_shims_sys[i].name, name)) return slx_shims_sys[i].fn;
   for (size_t i = 0; i < slx_shims_dl_count; ++i)
-    if (!strcmp(slx_shims_dl[i].name, name)) return slx_shims_dl[i].fn;
+    if (slx_streq(slx_shims_dl[i].name, name)) return slx_shims_dl[i].fn;
   for (size_t i = 0; i < sizeof k_alias / sizeof k_alias[0]; ++i)
-    if (!strcmp(k_alias[i][0], name)) return slx_find_impl(k_alias[i][1]);
+    if (slx_streq(k_alias[i][0], name)) return slx_find_impl(k_alias[i][1]);
   for (size_t i = 0; i < sizeof k_passthrough / sizeof k_passthrough[0]; ++i)
-    if (!strcmp(k_passthrough[i].name, name)) return k_passthrough[i].fn;
+    if (slx_streq(k_passthrough[i].name, name)) return k_passthrough[i].fn;
   return 0;
 }

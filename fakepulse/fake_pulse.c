@@ -49,6 +49,14 @@
 #define API __attribute__((visibility("default")))
 #define OUT_RATE 48000
 
+#ifndef SLX_BUILTIN
+/* Standalone fakepulse test build: no slx.h, so provide a local equality check. */
+static inline int slx_streq(const char* a, const char* b) {
+  while (*a && *a == *b) { ++a; ++b; }
+  return (unsigned char)*a == (unsigned char)*b;
+}
+#endif
+
 #ifdef SLX_BUILTIN
 /* Built into the slx loader: callbacks are guest code and must run with the
  * guest's %fs (see port/slx). Threads of our own get a guest TCB on demand. */
@@ -301,7 +309,7 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
   static int fixed = -1;
   if (fixed < 0) {
     const char* e = getenv("SR_PULSE_VOLUME");
-    fixed = e && (!strcmp(e, "fixed") || !strcmp(e, "100"));
+    fixed = e && (slx_streq(e, "fixed") || slx_streq(e, "100"));
   }
   float gain = 1.0f;
   if (!fixed) {
@@ -761,7 +769,7 @@ void* slx_pulse_symbol(const char* name) {
     {"pa_strerror", (void*)pa_strerror},
   };
   for (size_t i = 0; i < sizeof tab / sizeof tab[0]; ++i)
-    if (!strcmp(tab[i].n, name)) return tab[i].f;
+    if (slx_streq(tab[i].n, name)) return tab[i].f;
   return 0;
 }
 #endif

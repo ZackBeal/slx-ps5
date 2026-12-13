@@ -129,7 +129,7 @@ static void unimplemented(void) {
 
 static int import_index(const char* name) {
   for (int i = 0; i < g_nimports; ++i)
-    if (!strcmp(slx_import_name[i], name)) return i;
+    if (slx_streq(slx_import_name[i], name)) return i;
   if (g_nimports == SLX_MAX_IMPORTS) die("too many imports");
   slx_import_name[g_nimports] = name;
   return g_nimports++;
@@ -156,8 +156,9 @@ static void build_stubs(void) {
 }
 
 void* slx_find_raw(const char* name) {
+  if (!name) return 0;
   for (size_t i = 0; i < slx_raw_imports_count; ++i)
-    if (!strcmp(slx_raw_imports[i].name, name)) return slx_raw_imports[i].fn;
+    if (slx_streq(slx_raw_imports[i].name, name)) return slx_raw_imports[i].fn;
   return 0;
 }
 
@@ -366,7 +367,7 @@ void* slx_guest_sym(const char* name) {
     const Elf64_Sym* sy = (const Elf64_Sym*)(g_img.file + sh[i].sh_offset);
     const char* str = (const char*)(g_img.file + sh[sh[i].sh_link].sh_offset);
     for (size_t k = 0; k < sh[i].sh_size / sizeof *sy; ++k)
-      if (sy[k].st_shndx != SHN_UNDEF && !strcmp(str + sy[k].st_name, name)) return g_img.base + sy[k].st_value;
+      if (sy[k].st_shndx != SHN_UNDEF && slx_streq(str + sy[k].st_name, name)) return g_img.base + sy[k].st_value;
   }
   return 0;
 }
@@ -421,7 +422,8 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
   p = cr_str(p, " fs=");
   p = cr_str(p, g_crash_tcb ? "guest\n" : "host\n");
   (void)!write(STDERR_FILENO, buf, (size_t)(p - buf));
-  unlink("/data/soloist/slx.pid");
+  /* Leave slx.pid in place: the watchdog restarts us only when pidfile
+   * outlives the process (crash). Unlinking here looks like a clean quit. */
   _exit(128 + (sig > 0 ? sig : 11 /* SIGSEGV */));
 }
 uint64_t slx_raw_get_fs(void) {
@@ -522,12 +524,12 @@ static char** read_conf(int* argc_out) {
     *eq = 0;
     const char* k = line;
     char* v = strdup(eq + 1);
-    if (!strcmp(k, "exe")) av[1] = v, ac = ac < 2 ? 2 : ac;
-    else if (!strcmp(k, "arg")) { if (ac < 2) ac = 2; av[ac++] = v; }
-    else if (!strcmp(k, "env")) { char* e = strchr(v, '='); if (e) { *e = 0; setenv(v, e + 1, 1); } }
-    else if (!strcmp(k, "stdin")) { int fd = open(v, O_RDONLY); if (fd >= 0) dup2(fd, 0), close(fd); }
-    else if (!strcmp(k, "log")) { int fd = open(v, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd >= 0) dup2(fd, 1), dup2(fd, 2), close(fd); }
-    else if (!strcmp(k, "supervised")) g_supervised = atoi(v);
+    if (slx_streq(k, "exe")) av[1] = v, ac = ac < 2 ? 2 : ac;
+    else if (slx_streq(k, "arg")) { if (ac < 2) ac = 2; av[ac++] = v; }
+    else if (slx_streq(k, "env")) { char* e = strchr(v, '='); if (e) { *e = 0; setenv(v, e + 1, 1); } }
+    else if (slx_streq(k, "stdin")) { int fd = open(v, O_RDONLY); if (fd >= 0) dup2(fd, 0), close(fd); }
+    else if (slx_streq(k, "log")) { int fd = open(v, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd >= 0) dup2(fd, 1), dup2(fd, 2), close(fd); }
+    else if (slx_streq(k, "supervised")) g_supervised = atoi(v);
   }
   fclose(f);
   av[ac] = 0;
@@ -547,7 +549,7 @@ static void api_key_setup(int* argc, char*** argv) {
   char** in = *argv;
   const char* dataDir = 0;
   for (int i = 2; i + 1 < *argc; ++i)
-    if (!strcmp(in[i], "--data-dir") || !strcmp(in[i], "-D")) dataDir = in[i + 1];
+    if (slx_streq(in[i], "--data-dir") || slx_streq(in[i], "-D")) dataDir = in[i + 1];
   static char* av[8];
   int ac = 0;
   av[ac++] = in[0];
@@ -628,10 +630,17 @@ int main(int argc, char** argv) {
   install_crash_handlers();
 #endif
   slx_log("slx %s", SLX_VERSION);
+  /* One-shot startup diagnostic: tells us if GOT entries used by slx_data_symbol
+   * (stdio FILE*) and the internal strcmp (now bypassed but kept for the
+   * shims.c:204 passthrough) resolve to sane values. A NULL here on a reporter
+   * console pinpoints the issue. */
+  slx_log("diag: slx@%p strcmp %p stdin %p stdout %p stderr %p",
+          (void*)&slx_data_symbol, (void*)&strcmp,
+          (void*)&stdin, (void*)&stdout, (void*)&stderr);
 #ifdef SLX_PS5
   { /* no SLX_DNS (or "auto"): the console's own DNS server */
     const char* d = getenv("SLX_DNS");
-    if (!d || !*d || !strcmp(d, "auto")) {
+    if (!d || !*d || slx_streq(d, "auto")) {
       char ip[16];
       if (sr_console_dns(ip)) {
         setenv("SLX_DNS", ip, 1);
