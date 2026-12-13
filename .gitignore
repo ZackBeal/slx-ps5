@@ -4,3 +4,4 @@ dist/
 /tests/fakepulse/flush_test
 /tests/fakepulse/teardown_test
 /slx
+/tests/trace_test
