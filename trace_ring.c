@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ZackBeal
 #include "trace_ring.h"
+#include "slx.h"
 #include <errno.h>
 #include <unistd.h>
+
+/* Weak fallbacks so this file links without slx.c (host tests): the real
+ * strong definitions in slx.c (or a test override) win when present. */
+__attribute__((weak)) uintptr_t slx_guest_base(void) { return 0; }
+__attribute__((weak)) size_t slx_guest_size(void) { return 0; }
 
 _Static_assert(__atomic_always_lock_free(8, 0), "64-bit atomics must be lock-free");
 _Static_assert(__atomic_always_lock_free(4, 0), "32-bit atomics must be lock-free");
@@ -24,7 +30,7 @@ void trace_ring_init(trace_ring* r) {
 }
 
 int trace_ring_record(trace_ring* r, unsigned kind, uint64_t id, uint64_t depth,
-                      uint64_t value, int error) {
+                      uint64_t value, int64_t error) {
   if (atomic_exchange_explicit(&r->busy, 1, memory_order_acquire)) {
     atomic_fetch_add_explicit(&r->dropped, 1, memory_order_relaxed);
     return 0;
@@ -41,7 +47,7 @@ int trace_ring_record(trace_ring* r, unsigned kind, uint64_t id, uint64_t depth,
   atomic_store_explicit(&s->import_id, id, memory_order_relaxed);
   atomic_store_explicit(&s->depth, depth, memory_order_relaxed);
   atomic_store_explicit(&s->kind, kind, memory_order_relaxed);
-  atomic_store_explicit(&s->error, (uint64_t)(int64_t)error, memory_order_relaxed);
+  atomic_store_explicit(&s->error, (uint64_t)error, memory_order_relaxed);
   atomic_store_explicit(&s->version, n * 2, memory_order_release);
   atomic_store_explicit(&r->head, n, memory_order_release);
   atomic_store_explicit(&r->busy, 0, memory_order_release);
@@ -80,6 +86,27 @@ static char* number(char* p, uint64_t n) {
 static char* field(char* p, const char* name, uint64_t n) {
   return number(text(p, name), n);
 }
+static char* hexnum(char* p, uint64_t n) {
+  char digits[16];
+  unsigned count = 0;
+  do {
+    unsigned d = (unsigned)(n & 0xf);
+    digits[count++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    n >>= 4;
+  } while (n);
+  while (count) *p++ = digits[--count];
+  return p;
+}
+/* " (soloist+0xHEX)" when v lies in the mapped guest image. */
+static char* soloist_off(char* p, uint64_t v) {
+  const uintptr_t base = slx_guest_base();
+  const size_t size = slx_guest_size();
+  if (size && v >= base && v - base < size) {
+    p = hexnum(text(p, " (soloist+0x"), v - base);
+    p = text(p, ")");
+  }
+  return p;
+}
 static int output(int fd, const char* p, size_t len) {
   unsigned interruptions = 0;
   while (len) {
@@ -114,8 +141,8 @@ int trace_ring_crash_header(int fd, int signal_number, uintptr_t fault_address,
 }
 int trace_ring_dump(const trace_ring* r, int fd, uint64_t thread_id) {
   int saved = errno;
-  /* Eight fields, each at most 20 decimal digits + labels: < 320 bytes. */
-  char buf[320], *p = buf;
+  /* Eight fields (ARG adds guest_ra + soloist offsets): < 512 bytes. */
+  char buf[512], *p = buf;
   uint64_t head = atomic_load_explicit(&r->head, memory_order_acquire);
   p = field(p, "TRACE1 thread=", thread_id);
   p = field(p, " dropped=", atomic_load_explicit(&r->dropped, memory_order_relaxed));
@@ -130,8 +157,15 @@ int trace_ring_dump(const trace_ring* r, int fd, uint64_t thread_id) {
     p = field(p, " kind=", e.kind);
     p = field(p, " import=", e.import_id);
     p = field(p, " depth=", e.depth);
-    p = field(p, " value=", e.value);
-    p = field(p, " errno_bits=", e.error);
+    p = hexnum(text(p, " value=0x"), e.value);
+    p = soloist_off(p, e.value);
+    if (e.kind == SLX_TRACE_KIND_ARG) {
+      /* ARG carries the guest return address in the error field. */
+      p = hexnum(text(p, " guest_ra=0x"), e.error);
+      p = soloist_off(p, e.error);
+    } else {
+      p = field(p, " errno_bits=", e.error);
+    }
     *p++ = '\n';
     error = output(fd, buf, (size_t)(p - buf));
   }

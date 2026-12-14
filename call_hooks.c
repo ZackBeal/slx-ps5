@@ -9,6 +9,7 @@
 #include <time.h>
 
 int64_t slx_slow_ns = -1;
+_Atomic uint64_t slx_hb_tick;
 extern const char* slx_import_name[SLX_MAX_IMPORTS];
 static uint64_t now_ns(void) {
   struct timespec ts;
@@ -16,6 +17,7 @@ static uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 void slx_pre_call(void) {
+  atomic_fetch_add_explicit(&slx_hb_tick, 1, memory_order_relaxed);  /* guest-progress heartbeat */
   slx_tcb* t = slx_cur();
   if (slx_slow_ns > 0) t->call_start_ns = now_ns();
   errno = slx_errno_to_host(t->guest_errno);

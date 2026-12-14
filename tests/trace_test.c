@@ -23,6 +23,10 @@ static _Atomic int done;
 static _Thread_local slx_tcb tcb;
 const char* slx_import_name[SLX_MAX_IMPORTS];
 slx_tcb* slx_cur(void) { return &tcb; }
+/* Strong overrides for trace_ring.c's weak 0 fallbacks: a fake guest range
+ * so dumps annotate in-range values with (soloist+offset). */
+uintptr_t slx_guest_base(void) { return 0x100000000ULL; }
+size_t slx_guest_size(void) { return 0x2000000; }
 /* Deliberately distinct host/guest values test that real hooks use the
  * conversion result, not the input. Platform conversion tables are separate. */
 int slx_errno_to_host(int e) { return e + 100; }
@@ -140,6 +144,8 @@ static void session_child(const char* path) {
   errno = 100;
   slx_post_call(43);
   assert(tcb.guest_errno == 0 && errno == 100);
+  /* ARG (kind 3, seq 5): argv0 + guest RA inside the fake guest range. */
+  trace_session_arg(1, (uintptr_t)0x100001234ULL, (uintptr_t)0x100002a00ULL);
   assert(write_calls == writes_before); /* no writes from actual call hooks */
   write_mode = 4;
   assert(!trace_session_dump());
@@ -195,10 +201,11 @@ int main(void) {
   assert(strstr(output, "CRASH signal="));
   assert(strstr(output, " fault_address=1234 context=5678\n"));
   assert(strstr(output, "thread_pool_exhausted"));
-  assert(strstr(output, "seq=3 kind=2 import=1 depth=2 value=42"));
-  assert(strstr(output, "seq=1 kind=1 import=0 depth=1 value=123456"));
-  assert(strstr(output, "seq=4 kind=2 import=0 depth=1 value=43"));
-  assert(strstr(output, "seq=5 kind=1 import=2 depth=1"));
+  assert(strstr(output, "seq=3 kind=2 import=1 depth=2 value=0x2a"));
+  assert(strstr(output, "seq=1 kind=1 import=0 depth=1 value=0x1e240"));
+  assert(strstr(output, "seq=4 kind=2 import=0 depth=1 value=0x2b"));
+  assert(strstr(output, "seq=5 kind=3 import=1 depth=1 value=0x100001234 (soloist+0x1234) guest_ra=0x100002a00 (soloist+0x2a00)"));
+  assert(strstr(output, "seq=6 kind=1 import=2 depth=1"));
   assert(!strstr(output, "import=999 "));
   close(fd);
   unlink(path);
@@ -210,7 +217,7 @@ int main(void) {
   assert(n > 0);
   output[n] = 0;
   assert(strstr(output, " fault_address=999 context=888\n"));
-  assert(strstr(output, "seq=4 kind=2 import=0 depth=1 value=43"));
+  assert(strstr(output, "seq=4 kind=2 import=0 depth=1 value=0x2b"));
   close(fd);
   unlink(emergency);
   puts("production trace recorder/session tests passed");

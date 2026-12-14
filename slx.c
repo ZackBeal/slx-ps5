@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,12 +43,18 @@
 #include "shims.h"
 
 #ifndef SLX_VERSION
-#define SLX_VERSION "unknown"
+#define SLX_VERSION "v1.0.6-beta.2"
 #endif
 
 /* ------------------------------------------------------------------ logging */
 int slx_verbose;
+volatile int slx_fs_switch_err; /* tramp.S stores a failed sysarch errno here */
 void slx_log(const char* fmt, ...) {
+  const int fe = slx_fs_switch_err;
+  if (fe) { /* emitted once, at the next regular log call after the failure */
+    static volatile int reported;
+    if (fe != reported) { reported = fe; fprintf(stderr, "[slx] fs-switch err=%d\n", fe); }
+  }
   va_list ap;
   va_start(ap, fmt);
   fprintf(stderr, "[slx] ");
@@ -58,6 +65,9 @@ void slx_log(const char* fmt, ...) {
 
 /* ------------------------------------------------------------------ guest image */
 slx_image g_img;
+
+uintptr_t slx_guest_base(void) { return (uintptr_t)g_img.base; }
+size_t slx_guest_size(void) { return (size_t)g_img.span; }
 
 static void die(const char* what) {
   slx_log("fatal: %s (errno %d)", what, errno);
@@ -379,6 +389,12 @@ static char* cr_hex(char* p, uint64_t v) {
   for (int i = 15; i >= 0; --i) { unsigned d = (v >> (i * 4)) & 0xf; *p++ = (char)(d < 10 ? '0' + d : 'a' + (d - 10)); }
   return p;
 }
+static char* cr_hex_trim(char* p, uint64_t v) {
+  char tmp[16]; int n = 0;
+  do { unsigned d = (unsigned)(v & 0xf); tmp[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v >>= 4; } while (v);
+  while (n) *p++ = tmp[--n];
+  return p;
+}
 static char* cr_dec(char* p, int v) {
   if (v < 0) { *p++ = '-'; v = -v; }
   char tmp[11]; int n = 0;
@@ -422,6 +438,40 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
   p = cr_str(p, " fs=");
   p = cr_str(p, g_crash_tcb ? "guest\n" : "host\n");
   (void)!write(STDERR_FILENO, buf, (size_t)(p - buf));
+  if (g_crash_tcb) {
+    /* Up to 4 innermost side-stack entries: import + host impl + guest RA.
+     * Plain loads/writes only (signal-safe, no stdio); names are the stable
+     * relocation-time strings. */
+    trace_thread* tt = g_crash_tcb->trace ? g_crash_tcb->trace : trace_session_active();
+    const uint64_t depth = g_crash_tcb->depth;
+    const uintptr_t gb = slx_guest_base();
+    const size_t gs = slx_guest_size();
+    unsigned shown = 0;
+    for (uint64_t k = depth; k > 0 && shown < 4; --k, ++shown) {
+      if (k > SLX_SIDE_STACK) break;
+      const unsigned slot = (unsigned)(k - 1);
+      const uint64_t imp = tt ? trace_session_active_import(tt, slot) : UINT64_MAX;
+      const char* name = imp < (uint64_t)SLX_MAX_IMPORTS && slx_import_name[imp] ? slx_import_name[imp] : "?";
+      const uint64_t host = imp < (uint64_t)SLX_MAX_IMPORTS ? (uint64_t)(uintptr_t)slx_impl[imp] : 0;
+      const uint64_t ra = g_crash_tcb->side[slot];
+      char sbuf[512], *q = sbuf;
+      q = cr_str(q, "  side[");
+      q = cr_dec(q, (int)slot);
+      q = cr_str(q, "] import=");
+      while (*name && q < sbuf + sizeof sbuf - 80) *q++ = *name++;
+      q = cr_str(q, " host=0x");
+      q = cr_hex(q, host);
+      q = cr_str(q, " guest_RA=0x");
+      q = cr_hex(q, ra);
+      if (gs && ra >= gb && ra - gb < gs) {
+        q = cr_str(q, " (soloist+0x");
+        q = cr_hex_trim(q, ra - gb);
+        q = cr_str(q, ")");
+      }
+      *q++ = '\n';
+      (void)!write(STDERR_FILENO, sbuf, (size_t)(q - sbuf));
+    }
+  }
   /* Leave slx.pid in place: the watchdog restarts us only when pidfile
    * outlives the process (crash). Unlinking here looks like a clean quit. */
   _exit(128 + (sig > 0 ? sig : 11 /* SIGSEGV */));
@@ -497,6 +547,7 @@ void slx_on_clean_exit(void) {
   (void)trace_session_dump();
 #ifdef SLX_PS5
   unlink("/data/soloist/slx.pid"); /* a watchdog restarts us only if this outlives the process */
+  unlink("/data/soloist/heartbeat");
 #endif
 }
 
@@ -562,14 +613,42 @@ static void api_key_setup(int* argc, char*** argv) {
   slx_log("api-key.txt found (now removed): running setup-api-key%s%s, then exiting", dataDir ? " --data-dir " : "",
           dataDir ? dataDir : "");
 }
+/* Progress-gated heartbeat: sr-launch SIGKILLs+restarts us if this file goes stale (>30 s).
+ * Written only when slx_hb_tick advanced since the last beat. The counter is bumped by
+ * slx_pre_call (every guest->host transition) so a wedged guest stops it; the watcher
+ * never bumps its own counter (would self-certify liveness). */
+static void heartbeat_write(void) {
+  /* Sentinel so the very first call writes even before the guest has made a syscall: launcher
+   * sees the file exist, then our counter idle -> stale after 30 s (matches heartbeat.cpp). */
+  static uint64_t last_tick = (uint64_t)-1;
+  static time_t last_warn;
+  const uint64_t now_tick = atomic_load_explicit(&slx_hb_tick, memory_order_relaxed);
+  if (now_tick == last_tick) return; /* no guest progress -> stale file -> launcher restarts us */
+  int saved_errno = 0;
+  int fd = open(SLX_DIR "/heartbeat.tmp", O_WRONLY | O_CREAT | O_NOFOLLOW | O_TRUNC, 0644);
+  if (fd < 0) { saved_errno = errno; goto warn; }
+  if (write(fd, "ok\n", 3) != 3) { saved_errno = errno ? errno : EIO; close(fd); goto warn; }
+  if (close(fd) != 0) { saved_errno = errno; goto warn; }
+  if (rename(SLX_DIR "/heartbeat.tmp", SLX_DIR "/heartbeat") != 0) { saved_errno = errno; goto warn; }
+  last_tick = now_tick;
+  return;
+warn: {
+    unlink(SLX_DIR "/heartbeat.tmp");
+    const time_t now = time(0);
+    if (now - last_warn >= 60) { last_warn = now; slx_log("heartbeat: write failed (errno %d)", saved_errno); }
+  }
+}
 static void* quit_watcher(void* arg) {
   (void)arg;
   unlink(SLX_DIR "/quit");
+  unlink(SLX_DIR "/heartbeat");
   for (;;) {
+    heartbeat_write();
     sleep(1);
     if (access(SLX_DIR "/quit", F_OK) == 0) {
       unlink(SLX_DIR "/quit");
       unlink(SLX_DIR "/slx.pid");
+      unlink(SLX_DIR "/heartbeat");
       slx_log("quit file seen: stopping");
       (void)trace_session_dump(); /* flush in-memory records on clean exit */
       _exit(0);

@@ -29,6 +29,7 @@
 
 #include "slx.h"
 #include "shims.h"
+#include "trace_session.h"
 
 /* ------------------------------------------------------------------ clocks */
 int slx_clock_to_host(int c) {
@@ -238,9 +239,24 @@ static int s_pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, int c
 }
 static int s_pthread_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) { return LE(pthread_cond_timedwait(c, m, t)); }
 static int s_pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) { return LE(pthread_cond_wait(c, m)); }
-static int s_pthread_mutex_lock(pthread_mutex_t* m) { return LE(pthread_mutex_lock(m)); }
-static int s_pthread_mutex_trylock(pthread_mutex_t* m) { return LE(pthread_mutex_trylock(m)); }
-static int s_pthread_mutex_unlock(pthread_mutex_t* m) { return LE(pthread_mutex_unlock(m)); }
+/* Also declared by <pthread.h> where visible; the redeclaration is harmless
+ * and covers SDK headers that hide it behind feature macros. */
+int pthread_mutex_timedlock(pthread_mutex_t*, const struct timespec*);
+/* Diagnostic ARG event BEFORE the host call (even for a NULL/garbage mutex:
+ * no early return, so the crash reproduces on the diagnostic path). */
+#define MUTEX_ARG(m) do { \
+    slx_tcb* t = slx_cur(); \
+    trace_session_arg(t ? (uint16_t)t->idx : 0, (uintptr_t)(m), \
+                      t && t->depth && t->depth <= (uint64_t)SLX_SIDE_STACK \
+                        ? (uintptr_t)t->side[(unsigned)t->depth - 1] : 0); \
+  } while (0)
+static int s_pthread_mutex_lock(pthread_mutex_t* m) { MUTEX_ARG(m); return LE(pthread_mutex_lock(m)); }
+static int s_pthread_mutex_trylock(pthread_mutex_t* m) { MUTEX_ARG(m); return LE(pthread_mutex_trylock(m)); }
+static int s_pthread_mutex_unlock(pthread_mutex_t* m) { MUTEX_ARG(m); return LE(pthread_mutex_unlock(m)); }
+static int s_pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* abst) {
+  MUTEX_ARG(m);
+  return LE(pthread_mutex_timedlock(m, abst));
+}
 static int s_pthread_rwlock_rdlock(pthread_rwlock_t* r) { return LE(pthread_rwlock_rdlock(r)); }
 static int s_pthread_rwlock_wrlock(pthread_rwlock_t* r) { return LE(pthread_rwlock_wrlock(r)); }
 static int s_pthread_rwlock_unlock(pthread_rwlock_t* r) { return LE(pthread_rwlock_unlock(r)); }
@@ -638,7 +654,8 @@ const slx_shim slx_shims_core[] = {
     S(pthread_condattr_setclock), S(pthread_cond_init), S(pthread_cond_clockwait), S(pthread_rwlock_init),
     S(pthread_once), S(pthread_key_create), S(pthread_key_delete), S(__cxa_thread_atexit_impl),
     S(pthread_create), S(pthread_getschedparam), S(pthread_cond_timedwait), S(pthread_cond_wait),
-    S(pthread_mutex_lock), S(pthread_mutex_trylock), S(pthread_mutex_unlock), S(pthread_rwlock_rdlock),
+    S(pthread_mutex_lock), S(pthread_mutex_trylock), S(pthread_mutex_unlock), S(pthread_mutex_timedlock),
+    S(pthread_rwlock_rdlock),
     S(pthread_rwlock_wrlock), S(pthread_rwlock_unlock), S(pthread_join), S(pthread_detach), S(__register_atfork), S(sem_init),
     S(__ctype_b_loc), S(__ctype_tolower_loc), S(__ctype_toupper_loc), S(__ctype_get_mb_cur_max),
     S(__atomic_load), S(__atomic_store), S(__atomic_exchange), S(__atomic_load_16), S(__atomic_store_16),

@@ -69,8 +69,16 @@ slx_tcb* slx_tcb_from_fsbase(uint64_t fsbase);
 void* slx_stub_for(const char* name, void* host_fn);
 void* slx_find_raw(const char* name);
 void* slx_guest_sym(const char* name);
+uintptr_t slx_guest_base(void); /* mapped guest image (g_img.base/span) */
+size_t slx_guest_size(void);
+extern volatile int slx_fs_switch_err; /* tramp.S: last sysarch errno (0 = none) */
 int slx_trace_to(const char* path); /* error number; NULL dumps and stops */
 extern int64_t slx_slow_ns;
+/* Guest-progress heartbeat counter: slx_pre_call bumps it on every guest->host
+ * transition, so the slx.c watcher writes /data/soloist/heartbeat only while
+ * the guest is actually making calls. sr-launch SIGKILLs us on a stale file. */
+#include <stdatomic.h>
+extern _Atomic uint64_t slx_hb_tick;
 void slx_pre_call(void);
 slx_tcb* slx_post_call(uint64_t value);
 const char* slx_self_dir(void); /* directory of the slx executable */

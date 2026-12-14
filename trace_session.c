@@ -3,6 +3,7 @@
 #include "trace_session.h"
 #include "trace_ring.h"
 #include "slx_limits.h"
+#include "slx.h" /* slx_cur(): the current guest TCB (trace slot + depth) */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -95,6 +96,20 @@ void trace_session_return(trace_thread* t, uint64_t depth, uint64_t value, int e
   uint64_t id = depth && depth <= TRACE_DEPTH
     ? atomic_load_explicit(&t->active[depth - 1], memory_order_relaxed) : UINT64_MAX;
   trace_ring_record(&t->ring, TRACE_RETURN, id, depth, value, error);
+}
+trace_thread* trace_session_active(void) {
+  slx_tcb* t = slx_cur();
+  return t ? t->trace : 0;
+}
+uint64_t trace_session_active_import(const trace_thread* t, unsigned slot) {
+  if (!t || slot >= TRACE_DEPTH) return UINT64_MAX;
+  return atomic_load_explicit(&t->active[slot], memory_order_acquire);
+}
+void trace_session_arg(uint16_t import_idx, uintptr_t argv0, uintptr_t guest_ra) {
+  slx_tcb* t = slx_cur();
+  if (!t || !t->trace || !atomic_load_explicit(&enabled, memory_order_relaxed)) return;
+  trace_ring_record(&t->trace->ring, SLX_TRACE_KIND_ARG, import_idx, t->depth,
+                    (uint64_t)argv0, (int64_t)(uintptr_t)guest_ra);
 }
 static int dump(int crash, int sig, uintptr_t address, uintptr_t context) {
   int saved = errno;

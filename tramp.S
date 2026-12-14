@@ -46,7 +46,10 @@ slx_import_entry:
         lea T_HOSTFS(%rax), %rsi        /* &host fsbase */
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
-        syscall
+        syscall                         /* FreeBSD: CF set + rax=errno on failure */
+        jnc 1f
+        mov %eax, slx_fs_switch_err(%rip)
+1:
         sub $8, %rsp                    /* 8 pushes after the call: realign to 16 */
         call slx_pre_call               /* host side: errno in, bookkeeping */
         add $8, %rsp
@@ -84,7 +87,10 @@ slx_import_return:
         mov %rax, %rsi                  /* &tcb[0] holds the TCB address */
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
-        syscall
+        syscall                         /* FreeBSD: CF set + rax=errno on failure */
+        jnc 1f
+        mov %eax, slx_fs_switch_err(%rip)
+1:
         movdqu (%rsp), %xmm0
         movdqu 16(%rsp), %xmm1
         add $40, %rsp
