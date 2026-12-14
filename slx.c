@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <signal.h>
@@ -40,6 +41,7 @@
 #ifdef SLX_PS5
 #include "platform/ps5_dns.h"
 #endif
+#include "shadow_sync.h"
 #include "shims.h"
 
 #ifndef SLX_VERSION
@@ -48,18 +50,24 @@
 
 /* ------------------------------------------------------------------ logging */
 int slx_verbose;
+int slx_shadow_sync_enabled; /* shadow_sync.h: opt-in via SLX_SHADOW_SYNC */
 volatile int slx_fs_switch_err; /* tramp.S stores a failed sysarch errno here */
+/* Guarded against inter-line interleaving: without this, fprintf+vfprintf+fputc
+ * races other threads' triplets, mangling the log (seen in shadow_sync tests). */
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 void slx_log(const char* fmt, ...) {
   const int fe = slx_fs_switch_err;
-  if (fe) { /* emitted once, at the next regular log call after the failure */
-    static volatile int reported;
-    if (fe != reported) { reported = fe; fprintf(stderr, "[slx] fs-switch err=%d\n", fe); }
-  }
   va_list ap;
   va_start(ap, fmt);
+  pthread_mutex_lock(&g_log_mu);
+  if (fe) { /* emitted once, at the next regular log call after the failure */
+    static int reported;
+    if (fe != reported) { reported = fe; fprintf(stderr, "[slx] fs-switch err=%d\n", fe); }
+  }
   fprintf(stderr, "[slx] ");
   vfprintf(stderr, fmt, ap);
   fputc('\n', stderr);
+  pthread_mutex_unlock(&g_log_mu);
   va_end(ap);
 }
 
@@ -833,6 +841,12 @@ static void wait_for_supervisor(void) {
 }
 #endif
 
+/* Env flags are opt-in: only "1"/"true"/"yes" (any case) enable them;
+ * unset, empty, "0"/"false"/"no" and anything else leave them off. */
+static int env_truthy(const char* v) {
+  return v && (!strcasecmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes"));
+}
+
 int main(int argc, char** argv) {
 #ifdef SLX_PS5
   setvbuf(stdout, 0, _IOLBF, 0);
@@ -862,10 +876,18 @@ int main(int argc, char** argv) {
     return 2;
   }
   slx_verbose = getenv("SLX_VERBOSE") != NULL;
+  slx_shadow_sync_enabled = env_truthy(getenv("SLX_SHADOW_SYNC"));
+  if (slx_shadow_sync_enabled) slx_log("shadow sync: enabled (SLX_SHADOW_SYNC)");
   if (getenv("SLX_SLOWCALLS")) slx_slow_ns = (int64_t)(atof(getenv("SLX_SLOWCALLS")) * 1e6);
   if (getenv("SLX_TRACE")) slx_trace_to(getenv("SLX_TRACE"));
 #ifdef SLX_PS5
-  if (getenv("SLX_CRASH_HANDLER") || getenv("SLX_TRACE")) install_crash_handlers();
+  {
+    const char* crash = getenv("SLX_CRASH_HANDLER");
+    int crash_on = crash ? env_truthy(crash) : slx_shadow_sync_enabled;
+    if (!crash && slx_shadow_sync_enabled)
+      slx_log("shadow sync: enabling crash handler (SLX_CRASH_HANDLER unset)");
+    if (crash_on || getenv("SLX_TRACE")) install_crash_handlers();
+  }
 #else
   install_crash_handlers();
 #endif

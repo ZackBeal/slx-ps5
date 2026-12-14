@@ -5,3 +5,4 @@ dist/
 /tests/fakepulse/teardown_test
 /slx
 /tests/trace_test
+/tests/shadow_sync_test

@@ -8,7 +8,9 @@
 #include <ctype.h>
 #include <locale.h>
 #include <pthread.h>
+#if __has_include(<pthread_np.h>)
 #include <pthread_np.h>
+#endif
 #include <sched.h>
 #include <semaphore.h>
 #include <stdarg.h>
@@ -17,19 +19,43 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <sys/umtx.h>
+#if __has_include(<sys/umtx.h>)
+#include <sys/umtx.h> /* FreeBSD/PS5 futex backing; absent on glibc hosts */
+#endif
 #include <pwd.h>
 #include <sys/resource.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <wchar.h>
 #include <wctype.h>
-#include <xlocale.h>
+#if __has_include(<xlocale.h>)
+#include <xlocale.h> /* FreeBSD/PS5; glibc declares the *_l functions in locale.h */
+#endif
 #include <unistd.h>
 
+#include "shadow_sync.h"
 #include "slx.h"
 #include "shims.h"
 #include "trace_session.h"
+
+#if defined(__linux__) && !defined(SLX_PS5)
+/* arc4random_buf only reached glibc in 2.36; the Linux host-test build
+ * must not depend on it (FreeBSD/PS5 always have it). */
+#include <sys/random.h>
+static void slx_arc4random_buf(void* buf, size_t n) {
+  uint8_t* p = (uint8_t*)buf;
+  while (n) {
+    const ssize_t r = getrandom(p, n, 0);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      memset(p, 0, n);
+      break;
+    }
+    p += (size_t)r, n -= (size_t)r;
+  }
+}
+#define arc4random_buf slx_arc4random_buf
+#endif
 
 /* ------------------------------------------------------------------ clocks */
 int slx_clock_to_host(int c) {
@@ -38,8 +64,16 @@ int slx_clock_to_host(int c) {
     case 1: case 4: case 7: return CLOCK_MONOTONIC; /* MONOTONIC, _RAW, BOOTTIME */
     case 2: return CLOCK_PROCESS_CPUTIME_ID;
     case 3: return CLOCK_THREAD_CPUTIME_ID;
+#ifdef CLOCK_REALTIME_FAST
     case 5: return CLOCK_REALTIME_FAST;
+#else
+    case 5: return CLOCK_REALTIME_COARSE; /* glibc name for the same idea */
+#endif
+#ifdef CLOCK_MONOTONIC_FAST
     case 6: return CLOCK_MONOTONIC_FAST;
+#else
+    case 6: return CLOCK_MONOTONIC_COARSE;
+#endif
     default: return -1;
   }
 }
@@ -69,6 +103,15 @@ static long futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* 
     if (stats) { pthread_t th; pthread_create(&th, 0, fx_stats, 0); pthread_detach(th); }
   }
   const int cmd = op & 0x7f, realtime = op & 256;
+#if !defined(__FreeBSD__) && !defined(SLX_PS5)
+  /* glibc host build (host tests): there is no _umtx_op backing here and
+   * host threads never take this guest path. FreeBSD/PS5 keep the code
+   * below unchanged. */
+  (void)cmd, (void)realtime, (void)uaddr, (void)val, (void)to, (void)val3;
+  slx_log("futex op %d not supported on this host build", op);
+  errno = ENOSYS;
+  return -1;
+#else
   switch (cmd) {
     case 0: case 9: { /* FUTEX_WAIT (relative, monotonic), FUTEX_WAIT_BITSET (absolute) */
       __atomic_add_fetch(&g_fx_wait, 1, __ATOMIC_RELAXED);
@@ -103,13 +146,20 @@ static long futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* 
       errno = ENOSYS;
       return -1;
   }
+#endif
 }
 
 static long s_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
   (void)a6;
   switch (n) {
     case 39: return getpid();
+#ifdef __FreeBSD__
     case 186: return pthread_getthreadid_np(); /* gettid */
+#elif defined(__linux__) && defined(SYS_gettid)
+    case 186: return syscall(SYS_gettid); /* host test build */
+#else
+    case 186: return getpid();
+#endif
     case 202: return futex((uint32_t*)a1, (int)a2, (uint32_t)a3, (const struct timespec*)a4, (uint32_t)a6);
     case 228: return s_clock_gettime((int)a1, (struct timespec*)a2);
     case 318: arc4random_buf((void*)a1, (size_t)a2); return a2; /* getrandom */
@@ -189,6 +239,23 @@ static int s_pthread_mutexattr_setrobust(uint32_t* a, int r) {
   return 0;
 }
 static int s_pthread_mutex_init(pthread_mutex_t* m, const uint32_t* a) {
+  if (slx_shadow_sync_enabled) {
+    /* Shadow host object keyed by m; the guest bytes are left untouched.
+     * Encode the Linux kind at offset 16 for shadow_sync's byte scan.
+     * Robust/pshared attrs are dropped (no fork/shm here), as below. */
+    uint32_t kind = 0;
+    if (a) {
+      kind = *a & MA_TYPE;
+      if (*a & (MA_PSHARED | MA_ROBUST)) slx_log("shadow: dropping unsupported attrs");
+    }
+    uint8_t buf[40];
+    memset(buf, 0, sizeof buf);
+    memcpy(buf + 16, &kind, sizeof kind);
+    void* h = shadow_get_or_insert(SHADOW_MUTEX, (uintptr_t)m, buf);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    shadow_release(SHADOW_MUTEX, (uintptr_t)m, h); /* creation ref: slot stays LIVE */
+    return 0;
+  }
   if (!a) return pthread_mutex_init(m, 0);
   pthread_mutexattr_t h;
   pthread_mutexattr_init(&h);
@@ -201,6 +268,13 @@ static int s_pthread_mutex_init(pthread_mutex_t* m, const uint32_t* a) {
   return r;
 }
 static int s_pthread_mutex_consistent(pthread_mutex_t* m) { (void)m; return 0; }
+static int s_pthread_mutex_destroy(pthread_mutex_t* m) {
+  if (slx_shadow_sync_enabled) {
+    const int r = shadow_destroy(SHADOW_MUTEX, (uintptr_t)m);
+    return r == ENOENT ? 0 : LE(r); /* never created: nothing to destroy */
+  }
+  return LE(pthread_mutex_destroy(m));
+}
 
 /* condattr: bits 0..7 Linux clock id + 1, bit 8 pshared */
 static int s_pthread_condattr_init(uint32_t* a) { *a = 0; return 0; }
@@ -210,11 +284,33 @@ static int s_pthread_condattr_setclock(uint32_t* a, int c) {
   *a = (*a & ~0xffu) | (uint32_t)(c + 1);
   return 0;
 }
+/* The guest condattr_t is our uint32 encoding above, so getclock simply
+ * decodes it (the host pthread_condattr_getclock cannot read it). */
+static int s_pthread_condattr_getclock(const uint32_t* a, int* c) {
+  *c = a && (*a & 0xff) ? (int)(*a & 0xff) - 1 : 0; /* 0 = CLOCK_REALTIME */
+  return 0;
+}
 /* Linux pthread_cond_t is 48 bytes, the host uses the first 8: remember the
  * clock at the end for pthread_cond_clockwait(). */
 #define COND_TAG(c) ((uint32_t*)((uint8_t*)(c) + 40))
 static int s_pthread_cond_init(pthread_cond_t* c, const uint32_t* a) {
   const int lc = a && (*a & 0xff) ? (int)(*a & 0xff) - 1 : 0;
+  if (slx_shadow_sync_enabled) {
+    /* Pass the decoded guest clock (the getclock value) to shadow_sync
+     * via the same tag layout COND_TAG writes below. */
+    uint8_t buf[48];
+    uint32_t tag[2];
+    memset(buf, 0, sizeof buf);
+    tag[0] = 0x51c0u;
+    tag[1] = (uint32_t)lc;
+    memcpy(buf + 40, tag, sizeof tag);
+    void* h = shadow_get_or_insert(SHADOW_COND, (uintptr_t)c, buf);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    shadow_release(SHADOW_COND, (uintptr_t)c, h); /* creation ref: slot stays LIVE */
+    COND_TAG(c)[0] = 0x51c0u;
+    COND_TAG(c)[1] = (uint32_t)lc;
+    return 0;
+  }
   pthread_condattr_t h;
   pthread_condattr_init(&h);
   pthread_condattr_setclock(&h, slx_clock_to_host(lc));
@@ -224,8 +320,93 @@ static int s_pthread_cond_init(pthread_cond_t* c, const uint32_t* a) {
   COND_TAG(c)[1] = (uint32_t)lc;
   return r;
 }
+/* Shadow cond+mutex for wait-style calls: cond first, then mutex, and
+ * release in reverse order (mutex, then cond) after the host call. */
+static int shadow_acquire_cond_mutex(pthread_cond_t* c, pthread_mutex_t* m, void** sc, void** sm) {
+  *sc = shadow_get_or_insert(SHADOW_COND, (uintptr_t)c, (const void*)c);
+  if (!*sc) return errno ? errno : ENOMEM;
+  *sm = shadow_get_or_insert(SHADOW_MUTEX, (uintptr_t)m, (const void*)m);
+  if (!*sm) {
+    const int e = errno ? errno : ENOMEM;
+    shadow_release(SHADOW_COND, (uintptr_t)c, *sc);
+    return e;
+  }
+  return 0;
+}
+static void shadow_release_cond_mutex(pthread_cond_t* c, pthread_mutex_t* m, void* sc, void* sm) {
+  shadow_release(SHADOW_MUTEX, (uintptr_t)m, sm);
+  shadow_release(SHADOW_COND, (uintptr_t)c, sc);
+}
+static int s_pthread_cond_destroy(pthread_cond_t* c) {
+  if (slx_shadow_sync_enabled) {
+    const int r = shadow_destroy(SHADOW_COND, (uintptr_t)c);
+    return r == ENOENT ? 0 : LE(r);
+  }
+  return LE(pthread_cond_destroy(c));
+}
+static int s_pthread_cond_signal(pthread_cond_t* c) {
+  if (slx_shadow_sync_enabled) {
+    void* sc = shadow_get_or_insert(SHADOW_COND, (uintptr_t)c, (const void*)c);
+    if (!sc) return LE(errno ? errno : ENOMEM);
+    const int r = pthread_cond_signal((pthread_cond_t*)sc);
+    shadow_release(SHADOW_COND, (uintptr_t)c, sc);
+    return LE(r);
+  }
+  return LE(pthread_cond_signal(c));
+}
+static int s_pthread_cond_broadcast(pthread_cond_t* c) {
+  if (slx_shadow_sync_enabled) {
+    void* sc = shadow_get_or_insert(SHADOW_COND, (uintptr_t)c, (const void*)c);
+    if (!sc) return LE(errno ? errno : ENOMEM);
+    const int r = pthread_cond_broadcast((pthread_cond_t*)sc);
+    shadow_release(SHADOW_COND, (uintptr_t)c, sc);
+    return LE(r);
+  }
+  return LE(pthread_cond_broadcast(c));
+}
+/* Cond timeout diagnostic (rate-limited): a timed wait that expires may mean
+ * the host cond clock differs from the guest tag clock, waiting until a
+ * far-off deadline. Log the first 10 timeouts per run only. */
+static void log_cond_timeout(pthread_cond_t* c, int guest_clock, int host_clock,
+                             const struct timespec* deadline, const struct timespec* entry_ts, int rc) {
+  static uint64_t n;
+  if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) > 10) return;
+  struct timespec exit_ts;
+  clock_gettime(host_clock, &exit_ts);
+  const int64_t elapsed_ns = (int64_t)(exit_ts.tv_sec - entry_ts->tv_sec) * 1000000000ll +
+                             (int64_t)(exit_ts.tv_nsec - entry_ts->tv_nsec);
+  slx_log("shadow: cond_timedwait TIMEOUT c=0x%p guest_tag_clock=%d host_clock=%d deadline=%ld.%09ld elapsed_ns=%ld rc=%d",
+          (void*)c, guest_clock, host_clock,
+          deadline ? (long)deadline->tv_sec : 0L, deadline ? (long)deadline->tv_nsec : 0L,
+          (long)elapsed_ns, rc);
+}
 static int s_pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, int clk, const struct timespec* abst) {
   const int own = COND_TAG(c)[0] == 0x51c0u ? (int)COND_TAG(c)[1] : 0;
+  if (slx_shadow_sync_enabled) {
+    void *sc, *sm;
+    const int e = shadow_acquire_cond_mutex(c, m, &sc, &sm);
+    if (e) return LE(e);
+    const struct timespec* wait_t = abst;
+    struct timespec now_a, now_b, t;
+    if (clk != own) {
+      clock_gettime(slx_clock_to_host(clk), &now_a);
+      clock_gettime(slx_clock_to_host(own), &now_b);
+      int64_t d = (abst->tv_sec - now_a.tv_sec) * 1000000000ll + (abst->tv_nsec - now_a.tv_nsec);
+      if (d < 0) d = 0;
+      int64_t ns = now_b.tv_nsec + d % 1000000000ll;
+      t.tv_sec = now_b.tv_sec + d / 1000000000ll + ns / 1000000000ll;
+      t.tv_nsec = ns % 1000000000ll;
+      wait_t = &t;
+    }
+    int host_clock = slx_clock_to_host(own);
+    if (host_clock < 0) host_clock = CLOCK_REALTIME;
+    struct timespec entry_ts;
+    clock_gettime(host_clock, &entry_ts);
+    const int r = pthread_cond_timedwait((pthread_cond_t*)sc, (pthread_mutex_t*)sm, wait_t);
+    if (r == ETIMEDOUT) log_cond_timeout(c, own, host_clock, wait_t, &entry_ts, r);
+    shadow_release_cond_mutex(c, m, sc, sm);
+    return LE(r);
+  }
   if (clk == own) return LE(pthread_cond_timedwait(c, m, abst));
   struct timespec now_a, now_b, t;
   clock_gettime(slx_clock_to_host(clk), &now_a);
@@ -237,8 +418,34 @@ static int s_pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, int c
   t.tv_nsec = ns % 1000000000ll;
   return LE(pthread_cond_timedwait(c, m, &t));
 }
-static int s_pthread_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) { return LE(pthread_cond_timedwait(c, m, t)); }
-static int s_pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) { return LE(pthread_cond_wait(c, m)); }
+static int s_pthread_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) {
+  if (slx_shadow_sync_enabled) {
+    void *sc, *sm;
+    const int e = shadow_acquire_cond_mutex(c, m, &sc, &sm);
+    if (e) return LE(e);
+    const int guest_clock = COND_TAG(c)[0] == 0x51c0u ? (int)COND_TAG(c)[1] : 0;
+    int host_clock = slx_clock_to_host(guest_clock);
+    if (host_clock < 0) host_clock = CLOCK_REALTIME;
+    struct timespec entry_ts;
+    clock_gettime(host_clock, &entry_ts);
+    const int r = pthread_cond_timedwait((pthread_cond_t*)sc, (pthread_mutex_t*)sm, t);
+    if (r == ETIMEDOUT) log_cond_timeout(c, guest_clock, host_clock, t, &entry_ts, r);
+    shadow_release_cond_mutex(c, m, sc, sm);
+    return LE(r);
+  }
+  return LE(pthread_cond_timedwait(c, m, t));
+}
+static int s_pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) {
+  if (slx_shadow_sync_enabled) {
+    void *sc, *sm;
+    const int e = shadow_acquire_cond_mutex(c, m, &sc, &sm);
+    if (e) return LE(e);
+    const int r = pthread_cond_wait((pthread_cond_t*)sc, (pthread_mutex_t*)sm);
+    shadow_release_cond_mutex(c, m, sc, sm);
+    return LE(r);
+  }
+  return LE(pthread_cond_wait(c, m));
+}
 /* Also declared by <pthread.h> where visible; the redeclaration is harmless
  * and covers SDK headers that hide it behind feature macros. */
 int pthread_mutex_timedlock(pthread_mutex_t*, const struct timespec*);
@@ -250,21 +457,129 @@ int pthread_mutex_timedlock(pthread_mutex_t*, const struct timespec*);
                       t && t->depth && t->depth <= (uint64_t)SLX_SIDE_STACK \
                         ? (uintptr_t)t->side[(unsigned)t->depth - 1] : 0); \
   } while (0)
-static int s_pthread_mutex_lock(pthread_mutex_t* m) { MUTEX_ARG(m); return LE(pthread_mutex_lock(m)); }
-static int s_pthread_mutex_trylock(pthread_mutex_t* m) { MUTEX_ARG(m); return LE(pthread_mutex_trylock(m)); }
-static int s_pthread_mutex_unlock(pthread_mutex_t* m) { MUTEX_ARG(m); return LE(pthread_mutex_unlock(m)); }
+/* Each shadow op holds a table reference across the host call (released
+ * afterwards), so a concurrent destroy sees EBUSY instead of freeing the
+ * host object under a waiter or holder. */
+/* Lock-held-ref discipline: on a successful lock/trylock/timedlock we KEEP
+ * the table ref the get call took, so a concurrent destroy sees EBUSY while
+ * a thread is inside the critical section. unlock drops two refs on success
+ * (one for its own get, one from the matching lock); on failure drops one. */
+static int s_pthread_mutex_lock(pthread_mutex_t* m) {
+  MUTEX_ARG(m);
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_MUTEX, (uintptr_t)m, (const void*)m);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    const int r = pthread_mutex_lock((pthread_mutex_t*)h);
+    if (r) shadow_release(SHADOW_MUTEX, (uintptr_t)m, h); /* keep ref iff lock held */
+    return LE(r);
+  }
+  return LE(pthread_mutex_lock(m));
+}
+static int s_pthread_mutex_trylock(pthread_mutex_t* m) {
+  MUTEX_ARG(m);
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_MUTEX, (uintptr_t)m, (const void*)m);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    const int r = pthread_mutex_trylock((pthread_mutex_t*)h);
+    if (r) shadow_release(SHADOW_MUTEX, (uintptr_t)m, h);
+    return LE(r);
+  }
+  return LE(pthread_mutex_trylock(m));
+}
+static int s_pthread_mutex_unlock(pthread_mutex_t* m) {
+  MUTEX_ARG(m);
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get(SHADOW_MUTEX, (uintptr_t)m); /* unlock-of-unknown is EPERM, not create */
+    if (!h) return LE(EPERM);
+    const int r = pthread_mutex_unlock((pthread_mutex_t*)h);
+    shadow_release(SHADOW_MUTEX, (uintptr_t)m, h); /* balance the get */
+    if (!r) shadow_release(SHADOW_MUTEX, (uintptr_t)m, h); /* drop lock-held ref */
+    return LE(r);
+  }
+  return LE(pthread_mutex_unlock(m));
+}
 static int s_pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* abst) {
   MUTEX_ARG(m);
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_MUTEX, (uintptr_t)m, (const void*)m);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    const int r = pthread_mutex_timedlock((pthread_mutex_t*)h, abst);
+    if (r) shadow_release(SHADOW_MUTEX, (uintptr_t)m, h);
+    return LE(r);
+  }
   return LE(pthread_mutex_timedlock(m, abst));
 }
-static int s_pthread_rwlock_rdlock(pthread_rwlock_t* r) { return LE(pthread_rwlock_rdlock(r)); }
-static int s_pthread_rwlock_wrlock(pthread_rwlock_t* r) { return LE(pthread_rwlock_wrlock(r)); }
-static int s_pthread_rwlock_unlock(pthread_rwlock_t* r) { return LE(pthread_rwlock_unlock(r)); }
+/* Same lock-held-ref discipline as mutex: successful lock keeps the get's
+ * ref so destroy sees EBUSY until unlock. */
+static int s_pthread_rwlock_rdlock(pthread_rwlock_t* r) {
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_RWLOCK, (uintptr_t)r, (const void*)r);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    const int v = pthread_rwlock_rdlock((pthread_rwlock_t*)h);
+    if (v) shadow_release(SHADOW_RWLOCK, (uintptr_t)r, h);
+    return LE(v);
+  }
+  return LE(pthread_rwlock_rdlock(r));
+}
+static int s_pthread_rwlock_wrlock(pthread_rwlock_t* r) {
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_RWLOCK, (uintptr_t)r, (const void*)r);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    const int v = pthread_rwlock_wrlock((pthread_rwlock_t*)h);
+    if (v) shadow_release(SHADOW_RWLOCK, (uintptr_t)r, h);
+    return LE(v);
+  }
+  return LE(pthread_rwlock_wrlock(r));
+}
+static int s_pthread_rwlock_tryrdlock(pthread_rwlock_t* r) {
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_RWLOCK, (uintptr_t)r, (const void*)r);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    const int v = pthread_rwlock_tryrdlock((pthread_rwlock_t*)h);
+    if (v) shadow_release(SHADOW_RWLOCK, (uintptr_t)r, h);
+    return LE(v);
+  }
+  return LE(pthread_rwlock_tryrdlock(r));
+}
+static int s_pthread_rwlock_trywrlock(pthread_rwlock_t* r) {
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_RWLOCK, (uintptr_t)r, (const void*)r);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    const int v = pthread_rwlock_trywrlock((pthread_rwlock_t*)h);
+    if (v) shadow_release(SHADOW_RWLOCK, (uintptr_t)r, h);
+    return LE(v);
+  }
+  return LE(pthread_rwlock_trywrlock(r));
+}
+static int s_pthread_rwlock_unlock(pthread_rwlock_t* r) {
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get(SHADOW_RWLOCK, (uintptr_t)r);
+    if (!h) return LE(EPERM);
+    const int v = pthread_rwlock_unlock((pthread_rwlock_t*)h);
+    shadow_release(SHADOW_RWLOCK, (uintptr_t)r, h);
+    if (!v) shadow_release(SHADOW_RWLOCK, (uintptr_t)r, h);
+    return LE(v);
+  }
+  return LE(pthread_rwlock_unlock(r));
+}
+static int s_pthread_rwlock_destroy(pthread_rwlock_t* r) {
+  if (slx_shadow_sync_enabled) {
+    const int v = shadow_destroy(SHADOW_RWLOCK, (uintptr_t)r);
+    return v == ENOENT ? 0 : LE(v);
+  }
+  return LE(pthread_rwlock_destroy(r));
+}
 static int s_pthread_join(pthread_t t, void** r) { return LE(pthread_join(t, r)); }
 static int s_pthread_detach(pthread_t t) { return LE(pthread_detach(t)); }
 
 static int s_pthread_rwlock_init(pthread_rwlock_t* rw, const void* attr) {
   (void)attr;
+  if (slx_shadow_sync_enabled) {
+    void* h = shadow_get_or_insert(SHADOW_RWLOCK, (uintptr_t)rw, (const void*)rw);
+    if (!h) return LE(errno ? errno : ENOMEM);
+    shadow_release(SHADOW_RWLOCK, (uintptr_t)rw, h); /* creation ref: slot stays LIVE */
+    return 0;
+  }
   return pthread_rwlock_init(rw, 0);
 }
 
@@ -476,7 +791,16 @@ static char* s_strerror_r(int e, char* buf, size_t n) { /* GNU variant: returns 
   strerror_r(slx_errno_to_host(e), buf, n);
   return buf;
 }
-static int s___xpg_strerror_r(int e, char* buf, size_t n) { return strerror_r(slx_errno_to_host(e), buf, n); }
+static int s___xpg_strerror_r(int e, char* buf, size_t n) {
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+  /* glibc _GNU_SOURCE strerror_r returns char*, not int; copy manually. */
+  const char* s = strerror_r(slx_errno_to_host(e), buf, n);
+  if (s != buf && n) { size_t k = strnlen(s, n - 1); memcpy(buf, s, k); buf[k] = 0; }
+  return 0;
+#else
+  return strerror_r(slx_errno_to_host(e), buf, n);
+#endif
+}
 
 /* qsort: the comparator is guest code */
 static void* g_qs_cmp;
@@ -651,12 +975,14 @@ const slx_shim slx_shims_core[] = {
     S(pthread_mutexattr_init), S(pthread_mutexattr_destroy), S(pthread_mutexattr_settype),
     S(pthread_mutexattr_setpshared), S(pthread_mutexattr_setrobust), S(pthread_mutex_init),
     S(pthread_mutex_consistent), S(pthread_condattr_init), S(pthread_condattr_destroy),
-    S(pthread_condattr_setclock), S(pthread_cond_init), S(pthread_cond_clockwait), S(pthread_rwlock_init),
+    S(pthread_condattr_setclock), S(pthread_condattr_getclock), S(pthread_cond_init), S(pthread_cond_clockwait), S(pthread_rwlock_init),
     S(pthread_once), S(pthread_key_create), S(pthread_key_delete), S(__cxa_thread_atexit_impl),
     S(pthread_create), S(pthread_getschedparam), S(pthread_cond_timedwait), S(pthread_cond_wait),
     S(pthread_mutex_lock), S(pthread_mutex_trylock), S(pthread_mutex_unlock), S(pthread_mutex_timedlock),
+    S(pthread_mutex_destroy), S(pthread_cond_signal), S(pthread_cond_broadcast), S(pthread_cond_destroy),
     S(pthread_rwlock_rdlock),
-    S(pthread_rwlock_wrlock), S(pthread_rwlock_unlock), S(pthread_join), S(pthread_detach), S(__register_atfork), S(sem_init),
+    S(pthread_rwlock_wrlock), S(pthread_rwlock_unlock), S(pthread_rwlock_tryrdlock),
+    S(pthread_rwlock_trywrlock), S(pthread_rwlock_destroy), S(pthread_join), S(pthread_detach), S(__register_atfork), S(sem_init),
     S(__ctype_b_loc), S(__ctype_tolower_loc), S(__ctype_toupper_loc), S(__ctype_get_mb_cur_max),
     S(__atomic_load), S(__atomic_store), S(__atomic_exchange), S(__atomic_load_16), S(__atomic_store_16),
     S(__memcpy_chk), S(__memset_chk), S(__explicit_bzero_chk), S(__fdelt_chk), S(__fgets_chk),

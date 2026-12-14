@@ -19,6 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if __has_include(<strings.h>)
+#include <strings.h> /* glibc: bcmp is declared here, not in string.h */
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -39,13 +42,18 @@
 #include <sys/uio.h>
 #include <wchar.h>
 #include <wctype.h>
-#include <xlocale.h>
+#if __has_include(<xlocale.h>)
+#include <xlocale.h> /* FreeBSD/PS5; glibc declares the *_l functions in locale.h */
+#endif
 #include "slx.h"
 #include "shims.h"
 
 const uint64_t* slx_auxv;
 
 /* ------------------------------------------------------------------ errno */
+#ifndef ENOATTR
+# define ENOATTR ENODATA /* Linux glibc has no ENOATTR; ENODATA is the closest. */
+#endif
 static const int16_t k_errno_pairs[][2] = { /* {linux, host} where they differ */
     {11, EAGAIN},       {35, EDEADLK},      {36, ENAMETOOLONG}, {37, ENOLCK},
     {38, ENOSYS},       {39, ENOTEMPTY},    {40, ELOOP},        {42, ENOMSG},
@@ -360,20 +368,11 @@ static const slx_shim k_passthrough[] = {
     {"sincosf", (void*)sincosf},
     {"pthread_self", (void*)pthread_self},
     {"pthread_equal", (void*)pthread_equal},
-    {"pthread_mutex_lock", (void*)pthread_mutex_lock},
-    {"pthread_mutex_unlock", (void*)pthread_mutex_unlock},
-    {"pthread_mutex_trylock", (void*)pthread_mutex_trylock},
-    {"pthread_mutex_destroy", (void*)pthread_mutex_destroy},
-    {"pthread_cond_wait", (void*)pthread_cond_wait},
-    {"pthread_cond_signal", (void*)pthread_cond_signal},
-    {"pthread_cond_broadcast", (void*)pthread_cond_broadcast},
-    {"pthread_cond_destroy", (void*)pthread_cond_destroy},
+    /* pthread mutex/cond/rwlock operations are NOT passthroughs: the
+     * shims_core entries own them (shadow_sync host objects when
+     * SLX_SHADOW_SYNC is set, in-place host objects otherwise). */
     {"pthread_getspecific", (void*)pthread_getspecific},
     {"pthread_setspecific", (void*)pthread_setspecific},
-    {"pthread_rwlock_rdlock", (void*)pthread_rwlock_rdlock},
-    {"pthread_rwlock_wrlock", (void*)pthread_rwlock_wrlock},
-    {"pthread_rwlock_unlock", (void*)pthread_rwlock_unlock},
-    {"pthread_rwlock_destroy", (void*)pthread_rwlock_destroy},
     {"sched_yield", (void*)sched_yield},
     {"getpid", (void*)getpid},
     {"getppid", (void*)getppid},
@@ -482,7 +481,6 @@ static const slx_shim k_passthrough[] = {
     {"pread", (void*)pread},
     {"pthread_detach", (void*)pthread_detach},
     {"pthread_join", (void*)pthread_join},
-    {"pthread_cond_timedwait", (void*)pthread_cond_timedwait},
     {"sem_destroy", (void*)sem_destroy},
     {"sem_post", (void*)sem_post},
     {"sem_wait", (void*)sem_wait},
