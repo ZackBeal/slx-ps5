@@ -43,7 +43,7 @@
 #include "shims.h"
 
 #ifndef SLX_VERSION
-#define SLX_VERSION "v1.0.6-beta.3"
+#define SLX_VERSION "v1.0.6-beta.4"
 #endif
 
 /* ------------------------------------------------------------------ logging */
@@ -73,63 +73,128 @@ size_t slx_guest_size(void) { return (size_t)g_img.span; }
  * Cached at startup for crash-handler rip->module lookups. dl_iterate_phdr is
  * not signal-safe to call directly (rtld lock), so we walk it once at init
  * and read the snapshot from the signal handler. */
-#define SLX_MODMAP_MAX 48
+#define SLX_MODMAP_MAX 192
 typedef struct { uintptr_t base, end; char name[96]; } slx_module;
 static slx_module g_modules[SLX_MODMAP_MAX];
 static unsigned g_nmodules;
 #ifdef SLX_PS5
+#include <ps5/kernel.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
-/* Enumerate loaded modules via KERN_PROC_VMMAP (see tools/radio-probe/probe.cpp:920+).
- * dl_iterate_phdr builds on PS5 but isn't linked in -lkernel. VMMAP returns every
- * mapping with its backing path; we coalesce consecutive entries sharing one
- * kve_path into a single module. */
+/* Host module map for crash rip->module lookups, from two sources:
+ *  - a known-name dynlib probe (kernel_dynlib_handle + kernel_dynlib_mapbase_addr
+ *    via <ps5/kernel.h>, -lkernel already linked): gives a name+base where the
+ *    VMMAP path is hidden (beta.3 saw every kve_path empty on FW 4.03 and 9.40).
+ *    We have no size, so a probe gets a 16 MiB window only (base+0x1000000; note
+ *    base+0x10000000 would be 256 MiB) as a conservative crash-lookup region.
+ *  - raw KERN_PROC_VMMAP entries (see tools/radio-probe/probe.cpp vmwhere):
+ *    logged verbatim (paths included, empty or not) to show the raw landscape,
+ *    and coalesced by consecutive same path for named modules; anonymous
+ *    entries stay separate.
+ * dl_iterate_phdr builds on PS5 but isn't linked in -lkernel.
+ * g_modules order is lookup priority (module_lookup takes the first hit):
+ * exact named VMMAP modules, then probe windows, then anonymous segments. */
+#define SLX_VMMAP_LOG_MAX 128
+static void module_store(uintptr_t base, uintptr_t end, const char* name) {
+  if (g_nmodules >= SLX_MODMAP_MAX || !base || end <= base) return;
+  slx_module* m = &g_modules[g_nmodules++];
+  m->base = base;
+  m->end = end;
+  const char* slash = strrchr(name, '/');
+  if (slash) name = slash + 1;
+  size_t k = 0;
+  while (name[k] && k < sizeof m->name - 1) { m->name[k] = name[k]; ++k; }
+  m->name[k] = 0;
+}
 static void log_module_map(void) {
-  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
-  size_t sz = 0;
-  if (sysctl(mib, 4, 0, &sz, 0, 0) || !sz) { slx_log("module map: vmmap size failed (errno %d)", errno); return; }
-  sz += sz / 4;
-  uint8_t* mb = (uint8_t*)malloc(sz);
-  if (!mb) { slx_log("module map: oom"); return; }
-  if (sysctl(mib, 4, mb, &sz, 0, 0)) { slx_log("module map: vmmap read failed (errno %d)", errno); free(mb); return; }
   g_nmodules = 0;
-  const char* cur_path = 0;
-  uintptr_t cur_base = 0, cur_end = 0;
-  for (size_t o = 0; o + sizeof(struct kinfo_vmentry) <= sz;) {
-    const struct kinfo_vmentry* e = (const struct kinfo_vmentry*)(mb + o);
-    if (e->kve_structsize <= 0) break;
-    o += (size_t)e->kve_structsize;
-    if (!e->kve_path[0]) continue; /* anonymous mapping */
-    if (cur_path && !strcmp(cur_path, e->kve_path) && e->kve_start == cur_end) {
-      cur_end = e->kve_end;
+  /* 1. Known-name dynlib probe. */
+  static const char* const kDynlibNames[] = {
+      "libkernel.sprx", "libkernel_sys.sprx", "libkernel_web.sprx",
+      "libSceLibcInternal.sprx", "libSceLibcMw.sprx", "libc.so.1", "libpthread.so.0",
+      "libm.so.5", "libSceNet.sprx", "libSceNetCtl.sprx", "libSceSysmodule.sprx",
+      "libSceSystemService.sprx", "libSceUserService.sprx",
+  };
+  slx_module probes[sizeof kDynlibNames / sizeof kDynlibNames[0]];
+  unsigned nprobes = 0;
+  for (size_t i = 0; i < sizeof kDynlibNames / sizeof kDynlibNames[0]; ++i) {
+    const char* name = kDynlibNames[i];
+    uint32_t h = 0;
+    if (kernel_dynlib_handle(getpid(), name, &h)) {
+      if (slx_verbose) slx_log("  dynlib: %s not found", name);
       continue;
     }
-    if (cur_path && g_nmodules < SLX_MODMAP_MAX) {
-      slx_module* m = &g_modules[g_nmodules++];
-      m->base = cur_base;
-      m->end = cur_end;
-      const char* slash = cur_path;
-      for (const char* c = cur_path; *c; ++c) if (*c == '/') slash = c + 1;
-      size_t k = 0;
-      while (slash[k] && k < sizeof m->name - 1) { m->name[k] = slash[k]; ++k; }
-      m->name[k] = 0;
+    const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(getpid(), h);
+    if (!base) {
+      if (slx_verbose) slx_log("  dynlib: %s no mapbase", name);
+      continue;
     }
-    cur_path = e->kve_path;
-    cur_base = e->kve_start;
-    cur_end = e->kve_end;
+    /* Probe-window only (see header comment): real sizes are unknown. */
+    probes[nprobes].base = base;
+    probes[nprobes].end = base + 0x1000000; /* 16 MiB window */
+    size_t k = 0; /* stored name with the .sprx extension stripped for brevity */
+    while (name[k] && k < sizeof probes[nprobes].name - 1) { probes[nprobes].name[k] = name[k]; ++k; }
+    probes[nprobes].name[k] = 0;
+    const size_t len = strlen(probes[nprobes].name);
+    if (len > 5 && !strcmp(probes[nprobes].name + len - 5, ".sprx")) probes[nprobes].name[len - 5] = 0;
+    ++nprobes;
+    slx_log("  dynlib: %s base=0x%lx", name, (unsigned long)base);
   }
-  if (cur_path && g_nmodules < SLX_MODMAP_MAX) {
-    slx_module* m = &g_modules[g_nmodules++];
-    m->base = cur_base;
-    m->end = cur_end;
-    const char* slash = cur_path;
-    for (const char* c = cur_path; *c; ++c) if (*c == '/') slash = c + 1;
-    size_t k = 0;
-    while (slash[k] && k < sizeof m->name - 1) { m->name[k] = slash[k]; ++k; }
-    m->name[k] = 0;
+  /* 2. Raw VMMAP entries: named coalesced into g_modules now, anonymous deferred. */
+  uintptr_t anon_base[SLX_VMMAP_LOG_MAX], anon_end[SLX_VMMAP_LOG_MAX];
+  unsigned nanon = 0, nvmmap = 0;
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
+  size_t sz = 0;
+  if (sysctl(mib, 4, 0, &sz, 0, 0) || !sz) {
+    slx_log("module map: vmmap size failed (errno %d)", errno);
+  } else {
+    sz += sz / 4;
+    uint8_t* mb = (uint8_t*)malloc(sz);
+    if (!mb) {
+      slx_log("module map: oom");
+    } else if (sysctl(mib, 4, mb, &sz, 0, 0)) {
+      slx_log("module map: vmmap read failed (errno %d)", errno);
+      free(mb);
+    } else {
+      const char* cur_path = 0;
+      uintptr_t cur_base = 0, cur_end = 0;
+      for (size_t o = 0; o + sizeof(struct kinfo_vmentry) <= sz;) {
+        const struct kinfo_vmentry* e = (const struct kinfo_vmentry*)(mb + o);
+        if (e->kve_structsize <= 0) break;
+        o += (size_t)e->kve_structsize;
+        if (nvmmap < SLX_VMMAP_LOG_MAX) { /* kve_protection: VM_PROT bits 1=r 2=w 4=x */
+          const int p = e->kve_protection;
+          slx_log("  vmmap[%u] base=0x%lx size=0x%lx prot=%c%c%c off=0x%lx [%s]", nvmmap,
+                  (unsigned long)e->kve_start, (unsigned long)(e->kve_end - e->kve_start),
+                  p & 1 ? 'r' : '-', p & 2 ? 'w' : '-', p & 4 ? 'x' : '-',
+                  (unsigned long)e->kve_offset, e->kve_path);
+        }
+        ++nvmmap;
+        if (!e->kve_path[0]) { /* anonymous mapping: stays its own entry, after the probes */
+          if (cur_path) { module_store(cur_base, cur_end, cur_path); cur_path = 0; }
+          if (nanon < SLX_VMMAP_LOG_MAX) {
+            anon_base[nanon] = e->kve_start;
+            anon_end[nanon] = e->kve_end;
+            ++nanon;
+          }
+          continue;
+        }
+        if (cur_path && !strcmp(cur_path, e->kve_path) && e->kve_start == cur_end) {
+          cur_end = e->kve_end;
+          continue;
+        }
+        if (cur_path) module_store(cur_base, cur_end, cur_path);
+        cur_path = e->kve_path;
+        cur_base = e->kve_start;
+        cur_end = e->kve_end;
+      }
+      if (cur_path) module_store(cur_base, cur_end, cur_path);
+      free(mb);
+    }
   }
-  free(mb);
-  slx_log("module map: %u loaded", g_nmodules);
+  for (unsigned i = 0; i < nprobes; ++i) module_store(probes[i].base, probes[i].end, probes[i].name);
+  for (unsigned i = 0; i < nanon; ++i) module_store(anon_base[i], anon_end[i], "[anon]");
+  slx_log("module map: %u loaded (%u dynlib probes, %u vmmap entries)", g_nmodules, nprobes, nvmmap);
   for (unsigned i = 0; i < g_nmodules; ++i) {
     slx_log("  module[%u] %s base=0x%lx size=0x%lx", i, g_modules[i].name,
             (unsigned long)g_modules[i].base,
