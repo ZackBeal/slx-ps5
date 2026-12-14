@@ -43,7 +43,7 @@
 #include "shims.h"
 
 #ifndef SLX_VERSION
-#define SLX_VERSION "v1.0.6-beta.2"
+#define SLX_VERSION "v1.0.6-beta.3"
 #endif
 
 /* ------------------------------------------------------------------ logging */
@@ -68,6 +68,89 @@ slx_image g_img;
 
 uintptr_t slx_guest_base(void) { return (uintptr_t)g_img.base; }
 size_t slx_guest_size(void) { return (size_t)g_img.span; }
+
+/* ----------------------------------------------- host module map (diagnostic)
+ * Cached at startup for crash-handler rip->module lookups. dl_iterate_phdr is
+ * not signal-safe to call directly (rtld lock), so we walk it once at init
+ * and read the snapshot from the signal handler. */
+#define SLX_MODMAP_MAX 48
+typedef struct { uintptr_t base, end; char name[96]; } slx_module;
+static slx_module g_modules[SLX_MODMAP_MAX];
+static unsigned g_nmodules;
+#ifdef SLX_PS5
+#include <sys/sysctl.h>
+#include <sys/user.h>
+/* Enumerate loaded modules via KERN_PROC_VMMAP (see tools/radio-probe/probe.cpp:920+).
+ * dl_iterate_phdr builds on PS5 but isn't linked in -lkernel. VMMAP returns every
+ * mapping with its backing path; we coalesce consecutive entries sharing one
+ * kve_path into a single module. */
+static void log_module_map(void) {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
+  size_t sz = 0;
+  if (sysctl(mib, 4, 0, &sz, 0, 0) || !sz) { slx_log("module map: vmmap size failed (errno %d)", errno); return; }
+  sz += sz / 4;
+  uint8_t* mb = (uint8_t*)malloc(sz);
+  if (!mb) { slx_log("module map: oom"); return; }
+  if (sysctl(mib, 4, mb, &sz, 0, 0)) { slx_log("module map: vmmap read failed (errno %d)", errno); free(mb); return; }
+  g_nmodules = 0;
+  const char* cur_path = 0;
+  uintptr_t cur_base = 0, cur_end = 0;
+  for (size_t o = 0; o + sizeof(struct kinfo_vmentry) <= sz;) {
+    const struct kinfo_vmentry* e = (const struct kinfo_vmentry*)(mb + o);
+    if (e->kve_structsize <= 0) break;
+    o += (size_t)e->kve_structsize;
+    if (!e->kve_path[0]) continue; /* anonymous mapping */
+    if (cur_path && !strcmp(cur_path, e->kve_path) && e->kve_start == cur_end) {
+      cur_end = e->kve_end;
+      continue;
+    }
+    if (cur_path && g_nmodules < SLX_MODMAP_MAX) {
+      slx_module* m = &g_modules[g_nmodules++];
+      m->base = cur_base;
+      m->end = cur_end;
+      const char* slash = cur_path;
+      for (const char* c = cur_path; *c; ++c) if (*c == '/') slash = c + 1;
+      size_t k = 0;
+      while (slash[k] && k < sizeof m->name - 1) { m->name[k] = slash[k]; ++k; }
+      m->name[k] = 0;
+    }
+    cur_path = e->kve_path;
+    cur_base = e->kve_start;
+    cur_end = e->kve_end;
+  }
+  if (cur_path && g_nmodules < SLX_MODMAP_MAX) {
+    slx_module* m = &g_modules[g_nmodules++];
+    m->base = cur_base;
+    m->end = cur_end;
+    const char* slash = cur_path;
+    for (const char* c = cur_path; *c; ++c) if (*c == '/') slash = c + 1;
+    size_t k = 0;
+    while (slash[k] && k < sizeof m->name - 1) { m->name[k] = slash[k]; ++k; }
+    m->name[k] = 0;
+  }
+  free(mb);
+  slx_log("module map: %u loaded", g_nmodules);
+  for (unsigned i = 0; i < g_nmodules; ++i) {
+    slx_log("  module[%u] %s base=0x%lx size=0x%lx", i, g_modules[i].name,
+            (unsigned long)g_modules[i].base,
+            (unsigned long)(g_modules[i].end - g_modules[i].base));
+  }
+}
+/* Signal-safe: linear scan of snapshot. Returns 1 and fills out on hit. */
+static int module_lookup(uintptr_t addr, const char** out_name, uintptr_t* out_off) {
+  for (unsigned i = 0; i < g_nmodules; ++i) {
+    if (addr >= g_modules[i].base && addr < g_modules[i].end) {
+      *out_name = g_modules[i].name;
+      *out_off = addr - g_modules[i].base;
+      return 1;
+    }
+  }
+  return 0;
+}
+#else
+static void log_module_map(void) {}
+static int module_lookup(uintptr_t a, const char** n, uintptr_t* o) { (void)a; (void)n; (void)o; return 0; }
+#endif
 
 static void die(const char* what) {
   slx_log("fatal: %s (errno %d)", what, errno);
@@ -438,6 +521,19 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
   p = cr_str(p, " fs=");
   p = cr_str(p, g_crash_tcb ? "guest\n" : "host\n");
   (void)!write(STDERR_FILENO, buf, (size_t)(p - buf));
+  { /* module lookup for rip: tells us which host .sprx owns the fault site. */
+    const uintptr_t rip = uc ? (uintptr_t)uc->uc_mcontext.mc_rip : 0;
+    const char* name = 0; uintptr_t off = 0;
+    if (rip && module_lookup(rip, &name, &off)) {
+      char mbuf[256], *q = mbuf;
+      q = cr_str(q, "  rip in ");
+      while (*name && q < mbuf + sizeof mbuf - 32) *q++ = *name++;
+      q = cr_str(q, "+0x");
+      q = cr_hex_trim(q, off);
+      *q++ = '\n';
+      (void)!write(STDERR_FILENO, mbuf, (size_t)(q - mbuf));
+    }
+  }
   if (g_crash_tcb) {
     /* Up to 4 innermost side-stack entries: import + host impl + guest RA.
      * Plain loads/writes only (signal-safe, no stdio); names are the stable
@@ -716,6 +812,7 @@ int main(int argc, char** argv) {
   slx_log("diag: slx@%p strcmp %p stdin %p stdout %p stderr %p",
           (void*)&slx_data_symbol, (void*)&strcmp,
           (void*)&stdin, (void*)&stdout, (void*)&stderr);
+  log_module_map();
 #ifdef SLX_PS5
   { /* no SLX_DNS (or "auto"): the console's own DNS server */
     const char* d = getenv("SLX_DNS");
