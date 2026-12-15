@@ -124,10 +124,13 @@ static int linux_of(int host_err) { return slx_errno_to_linux(host_err); }
 static void check_shadow_kind(uint8_t* guest, int expect_linux_kind) {
   void* h = shadow_get(SHADOW_MUTEX, (uintptr_t)guest);
   assert(h);
-#if defined(__linux__)
+#if defined(__GLIBC__)
   uint32_t k = 0;
   memcpy(&k, (const uint8_t*)h + 16, sizeof k); /* glibc host __kind */
-  assert((int)k == expect_linux_kind);
+  /* Mask off glibc's upper internal flags (e.g. PTHREAD_MUTEX_NO_ELISION_NP
+   * = 0x200 on lock-elision builds such as Ubuntu 24.04) matching glibc's
+   * PTHREAD_MUTEX_TYPE_MASK (0x7f). */
+  assert((int)(k & 0x7fu) == expect_linux_kind);
 #else
   (void)expect_linux_kind; /* behavioural checks in the caller cover this */
 #endif
