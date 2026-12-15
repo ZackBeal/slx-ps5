@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pulse/context.h>
 #include <pulse/error.h>
@@ -112,29 +113,43 @@ struct pa_threaded_mainloop {
   pthread_cond_t cond, accept;
   pthread_t th;
   int running, started, dead; /* dead: freed by the client, kept so late calls stay safe */
+  int stopped;
   job *head, *tail;
   pa_mainloop_api api;
   struct pa_stream* streams[8];
 };
 
+/* Release a detached job list without invoking j->fn (guest callbacks): the
+ * mainloop is stopped or freed, so only the reference post() took is dropped. */
+static void release_jobs(job* j) {
+  while (j) {
+    job* next = j->next;
+    if (j->release) j->release(j->a);
+    free(j);
+    j = next;
+  }
+}
 /* Queue a callback for the mainloop thread. Takes the (recursive) loop lock itself:
  * clients don't always hold it, and an unlocked append raced the loop thread
  * (crash on the PS5 when Soloist tore its stream down). */
 static void post_ref(pa_threaded_mainloop* m, void (*fn)(void*, void*, intptr_t), void* a, void* b, intptr_t c,
                      void (*release)(void*)) {
-  if (m->dead) { /* the client freed the loop but still tears objects down: drop the job */
+  job* j = calloc(1, sizeof *j);
+  if (!j) {
     if (release) release(a);
     return;
   }
-  job* j = calloc(1, sizeof *j);
   j->fn = fn, j->a = a, j->b = b, j->c = c, j->release = release;
   pthread_mutex_lock(&m->mx);
+  if (m->dead || m->stopped) { /* loop stopped/freed but objects still torn down: drop the job */
+    pthread_mutex_unlock(&m->mx);
+    free(j);
+    if (release) release(a);
+    return;
+  }
   if (m->tail) m->tail->next = j; else m->head = j;
   m->tail = j;
   pthread_mutex_unlock(&m->mx);
-}
-static void post(pa_threaded_mainloop* m, void (*fn)(void*, void*, intptr_t), void* a, void* b, intptr_t c) {
-  post_ref(m, fn, a, b, c, 0);
 }
 
 /* ------------------------------------------------------------------ operation */
@@ -179,6 +194,8 @@ struct pa_stream {
   pa_stream_notify_cb_t state_cb, started_cb, underflow_cb;
   void *state_ud, *started_ud, *underflow_ud;
   int corked, started, out_fd, out_unix, out_tcp;
+  pthread_mutex_t out_mx; /* guards out_fd/out_tcp/out_unix/disconnected during stream_output */
+  int disconnected;
   double out_retry;
   char out_path[108];
   uint64_t written, played;     /* frames at the client rate */
@@ -266,8 +283,92 @@ static int16_t to16(float v) {
   if (v < -32768.0f) v = -32768.0f;
   return (int16_t)lrintf(v);
 }
+/* Bounded TCP connect: never block the writing (guest) thread unboundedly. */
+static int tcp_connect_bounded(const struct sockaddr_in* a, double timeout_s) {
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  const int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    close(fd);
+    return -1;
+  }
+  if (connect(fd, (const struct sockaddr*)a, sizeof *a) == 0) return fd;
+  if (errno != EINPROGRESS) {
+    close(fd);
+    return -1;
+  }
+  const double deadline = now_s() + timeout_s;
+  for (;;) {
+    if (now_s() >= deadline) {
+      close(fd);
+      return -1;
+    }
+    struct pollfd pfd = {fd, POLLOUT, 0};
+    const int timeout_ms = (int)((deadline - now_s()) * 1000.0);
+    if (timeout_ms <= 0) {
+      close(fd);
+      return -1;
+    }
+    const int r = poll(&pfd, 1, timeout_ms);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return -1;
+    }
+    if (r == 0) {
+      close(fd);
+      return -1;
+    }
+    if (pfd.revents & POLLNVAL) {
+      close(fd);
+      return -1;
+    }
+    int err = 0;
+    socklen_t elen = sizeof err;
+    if ((pfd.revents & POLLOUT) && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) return fd;
+    close(fd);
+    return -1;
+  }
+}
+
+/* Send all bytes before deadline on a non-blocking socket; -1 on failure/timeout
+ * (the caller then closes the fd: a partial frame must never be left behind). */
+static int tcp_send_all_bounded(int fd, const uint8_t* p, size_t n, double deadline) {
+  while (n > 0) {
+    const ssize_t w = send(fd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (w > 0) {
+      p += (size_t)w;
+      n -= (size_t)w;
+      continue;
+    }
+    if (w < 0 && errno == EINTR) continue;
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      const int timeout_ms = (int)((deadline - now_s()) * 1000.0);
+      if (timeout_ms <= 0) return -1;
+      struct pollfd pfd = {fd, POLLOUT, 0};
+      const int r = poll(&pfd, 1, timeout_ms);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) return -1;
+      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+      continue;
+    }
+    return -1;
+  }
+  return 0;
+}
+
 static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
-  if (frames == 0) return;
+  pthread_mutex_lock(&s->out_mx);
+  if (s->disconnected) {
+    pthread_mutex_unlock(&s->out_mx);
+    return;
+  }
+  if (frames == 0) {
+    pthread_mutex_unlock(&s->out_mx);
+    return;
+  }
   if (s->out_fd < 0 && s->out_tcp && now_s() >= s->out_retry) {
     s->out_retry = now_s() + 1.0;
     char host[sizeof s->out_path];
@@ -275,19 +376,17 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
     char* colon = strrchr(host, ':');
     if (colon) {
       *colon = 0;
+      const int port = atoi(colon + 1);
       struct sockaddr_in a;
       memset(&a, 0, sizeof a);
       a.sin_family = AF_INET;
-      a.sin_port = htons((uint16_t)atoi(colon + 1));
-      inet_pton(AF_INET, host, &a.sin_addr);
-      int fd = socket(AF_INET, SOCK_STREAM, 0);
-      int one = 1;
-      if (fd >= 0) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-      if (fd >= 0 && connect(fd, (struct sockaddr*)&a, sizeof a) == 0) {
-        s->out_fd = fd;
-        lg("output connected: tcp %s", s->out_path);
-      } else if (fd >= 0) {
-        close(fd);
+      if (port > 0 && port <= 65535 && inet_pton(AF_INET, host, &a.sin_addr) == 1) {
+        a.sin_port = htons((uint16_t)port);
+        const int fd = tcp_connect_bounded(&a, 0.25);
+        if (fd >= 0) {
+          s->out_fd = fd;
+          lg("output connected: tcp %s", s->out_path);
+        }
       }
     }
   }
@@ -305,7 +404,10 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
       close(fd);
     }
   }
-  if (s->out_fd < 0) return;
+  if (s->out_fd < 0) {
+    pthread_mutex_unlock(&s->out_mx);
+    return;
+  }
   static int fixed = -1;
   if (fixed < 0) {
     const char* e = getenv("SR_PULSE_VOLUME");
@@ -321,7 +423,10 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
   const size_t need = frames * OUT_RATE / s->ss.rate + 4;
   if (need > s->obuf_frames) {
     int16_t* nb = realloc(s->obuf, need * 4);
-    if (!nb) return;
+    if (!nb) {
+      pthread_mutex_unlock(&s->out_mx);
+      return;
+    }
     s->obuf = nb, s->obuf_frames = need;
   }
   int16_t* out = s->obuf;
@@ -353,27 +458,40 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
    * the new audio. Sent from here, the writing thread, so frames never interleave. */
   if (s->out_tcp && __atomic_exchange_n(&s->flush_pending, 0, __ATOMIC_ACQ_REL)) {
     static const uint8_t fl[5] = {4, 0, 0, 0, 0};
-    if (send(s->out_fd, fl, 5, MSG_NOSIGNAL) != 5) {
+    /* bounded: on failure/timeout close at once, never leave a partial frame */
+    if (tcp_send_all_bounded(s->out_fd, fl, 5, now_s() + 0.25) != 0) {
+      lg("output disconnected");
       close(s->out_fd);
       s->out_fd = -1;
+      pthread_mutex_unlock(&s->out_mx);
       return;
     }
   }
   if (s->out_tcp && left) { /* frame header: type 1 (PCM), little-endian length */
     uint8_t hdr[5] = {1, (uint8_t)left, (uint8_t)(left >> 8), (uint8_t)(left >> 16), (uint8_t)(left >> 24)};
-    if (send(s->out_fd, hdr, 5, MSG_NOSIGNAL) != 5) {
+    if (tcp_send_all_bounded(s->out_fd, hdr, 5, now_s() + 0.25) != 0) {
+      lg("output disconnected");
       close(s->out_fd);
       s->out_fd = -1;
+      pthread_mutex_unlock(&s->out_mx);
       return;
     }
   }
+  if (s->out_tcp) {
+    if (left && tcp_send_all_bounded(s->out_fd, p, left, now_s() + 0.25) != 0) {
+      lg("output disconnected");
+      close(s->out_fd);
+      s->out_fd = -1;
+    }
+    pthread_mutex_unlock(&s->out_mx);
+    return;
+  }
   while (left) {
-    ssize_t w = s->out_tcp ? send(s->out_fd, p, left, MSG_NOSIGNAL) /* blocking: keep frames whole */
-                : s->out_unix ? send(s->out_fd, p, left, MSG_NOSIGNAL | MSG_DONTWAIT) : write(s->out_fd, p, left);
+    ssize_t w = s->out_unix ? send(s->out_fd, p, left, MSG_NOSIGNAL | MSG_DONTWAIT) : write(s->out_fd, p, left);
     if (w < 0 && errno == EINTR) continue;
     if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break; /* reader slow: drop, never block */
     if (w <= 0) {
-      if (s->out_unix || s->out_tcp) {
+      if (s->out_unix) {
         lg("output disconnected");
         close(s->out_fd);
         s->out_fd = -1;
@@ -382,6 +500,7 @@ static void stream_output(pa_stream* s, const uint8_t* data, size_t frames) {
     }
     p += w, left -= (size_t)w;
   }
+  pthread_mutex_unlock(&s->out_mx);
 }
 
 /* ------------------------------------------------------------------ mainloop thread */
@@ -431,18 +550,40 @@ API pa_threaded_mainloop* pa_threaded_mainloop_new(void) {
   return m;
 }
 API int pa_threaded_mainloop_start(pa_threaded_mainloop* m) {
+  pthread_mutex_lock(&m->mx);
   m->running = 1;
+  m->stopped = 0;
   m->started = 1;
+  pthread_mutex_unlock(&m->mx);
   lg("threaded_mainloop_start");
-  return pthread_create(&m->th, NULL, loop_main, m) ? -1 : 0;
+  if (pthread_create(&m->th, NULL, loop_main, m) != 0) {
+    pthread_mutex_lock(&m->mx);
+    m->running = 0;
+    m->started = 0;
+    pthread_mutex_unlock(&m->mx);
+    return -1;
+  }
+  return 0;
 }
 API void pa_threaded_mainloop_stop(pa_threaded_mainloop* m) {
-  if (!m->started) return;
   pthread_mutex_lock(&m->mx);
+  m->stopped = 1;
+  if (!m->started) {
+    job* leftover = m->head;
+    m->head = m->tail = NULL;
+    pthread_mutex_unlock(&m->mx);
+    release_jobs(leftover);
+    return;
+  }
   m->running = 0;
+  m->started = 0;
   pthread_mutex_unlock(&m->mx);
   pthread_join(m->th, NULL);
-  m->started = 0;
+  pthread_mutex_lock(&m->mx);
+  job* leftover = m->head;
+  m->head = m->tail = NULL;
+  pthread_mutex_unlock(&m->mx);
+  release_jobs(leftover);
 }
 API void pa_threaded_mainloop_free(pa_threaded_mainloop* m) {
   if (!m) return;
@@ -451,7 +592,11 @@ API void pa_threaded_mainloop_free(pa_threaded_mainloop* m) {
    * it): keep the memory and its mutex valid instead of freeing (crash on the PS5). */
   pthread_mutex_lock(&m->mx);
   m->dead = 1;
+  m->stopped = 1;
+  job* leftover = m->head;
+  m->head = m->tail = NULL;
   pthread_mutex_unlock(&m->mx);
+  release_jobs(leftover);
 }
 API void pa_threaded_mainloop_lock(pa_threaded_mainloop* m) { pthread_mutex_lock(&m->mx); }
 API void pa_threaded_mainloop_unlock(pa_threaded_mainloop* m) { pthread_mutex_unlock(&m->mx); }
@@ -502,6 +647,11 @@ API pa_operation* pa_context_subscribe(pa_context* c, pa_subscription_mask_t m, 
 }
 
 typedef struct { pa_context* c; pa_sink_input_info_cb_t cb; void* ud; uint32_t idx; } sii_req;
+static void sii_release(void* a) {
+  sii_req* r = (sii_req*)a;
+  pa_context_unref(r->c);
+  free(r);
+}
 static void sink_input_reply(void* a, void* b, intptr_t c_) {
   (void)b, (void)c_;
   sii_req* r = a;
@@ -524,12 +674,12 @@ static void sink_input_reply(void* a, void* b, intptr_t c_) {
     CALL4(r->cb, r->c, &i, 0, r->ud);
     CALL4(r->cb, r->c, NULL, 1, r->ud);
   }
-  free(r);
 }
 API pa_operation* pa_context_get_sink_input_info(pa_context* c, uint32_t idx, pa_sink_input_info_cb_t cb, void* ud) {
   sii_req* r = calloc(1, sizeof *r);
   r->c = c, r->cb = cb, r->ud = ud, r->idx = idx;
-  post(c->ml, sink_input_reply, r, NULL, 0);
+  __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+  post_ref(c->ml, sink_input_reply, r, NULL, 0, sii_release);
   return op_new();
 }
 static void notify_volume_change(void* a, void* b, intptr_t idx) {
@@ -562,6 +712,7 @@ API pa_stream* pa_stream_new_with_proplist(pa_context* c, const char* name, cons
   s->frame = sample_bytes(ss->format) * ss->channels;
   s->state = PA_STREAM_UNCONNECTED;
   s->out_fd = -1;
+  pthread_mutex_init(&s->out_mx, NULL);
   s->rs_pos = 0.0;
   lg("stream_new(%s): format %d, %u Hz, %u ch", name ? name : "", (int)ss->format, ss->rate, ss->channels);
   pthread_mutex_lock(&c->ml->mx);
@@ -580,7 +731,11 @@ API void pa_stream_unref(pa_stream* s) {
   for (int i = 0; i < 8; ++i)
     if (m->streams[i] == s) m->streams[i] = NULL;
   pthread_mutex_unlock(&m->mx);
+  pthread_mutex_lock(&s->out_mx);
   if (s->out_fd >= 0) close(s->out_fd);
+  s->out_fd = -1;
+  pthread_mutex_unlock(&s->out_mx);
+  pthread_mutex_destroy(&s->out_mx);
   pa_context* c = s->ctx;
   free(s->obuf);
   free(s);
@@ -593,6 +748,14 @@ API int pa_stream_connect_playback(pa_stream* s, const char* dev, const pa_buffe
                                    const pa_cvolume* vol, pa_stream* sync) {
   (void)dev, (void)sync;
   const char* path = getenv("SR_PULSE_OUT");
+  pthread_mutex_lock(&s->out_mx);
+  if (s->out_fd >= 0) {
+    close(s->out_fd);
+    s->out_fd = -1;
+  }
+  s->disconnected = 0;
+  s->out_tcp = 0;
+  s->out_unix = 0;
   if (path && !strncmp(path, "tcp:", 4)) {
     s->out_tcp = 1;
     snprintf(s->out_path, sizeof s->out_path, "%s", path + 4);
@@ -602,19 +765,28 @@ API int pa_stream_connect_playback(pa_stream* s, const char* dev, const pa_buffe
   } else if (path) {
     s->out_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   }
+  const int logged_fd = s->out_fd;
+  pthread_mutex_unlock(&s->out_mx);
   if (vol) s->ctx->vol = *vol;
   s->corked = (flags & PA_STREAM_START_CORKED) != 0;
   s->target = attr && attr->tlength != (uint32_t)-1 ? attr->tlength / s->frame : s->ss.rate / 5; /* 200 ms */
   if (s->target < s->ss.rate / 50) s->target = s->ss.rate / 50;
   s->clock_t0 = now_s();
   lg("connect_playback(dev=%s, flags=%x, tlength=%d) -> buffer %llu frames, out=%s fd %d", dev ? dev : "default",
-     (unsigned)flags, attr ? (int)attr->tlength : -1, (unsigned long long)s->target, path ? path : "-", s->out_fd);
+     (unsigned)flags, attr ? (int)attr->tlength : -1, (unsigned long long)s->target, path ? path : "-", logged_fd);
   stream_set_state(s, NULL, PA_STREAM_CREATING);
   post_stream(s, stream_set_state, NULL, PA_STREAM_READY);
   return 0;
 }
 API int pa_stream_disconnect(pa_stream* s) {
   lg("stream_disconnect");
+  pthread_mutex_lock(&s->out_mx);
+  s->disconnected = 1;
+  if (s->out_fd >= 0) {
+    close(s->out_fd);
+    s->out_fd = -1;
+  }
+  pthread_mutex_unlock(&s->out_mx);
   post_stream(s, stream_set_state, NULL, PA_STREAM_TERMINATED);
   return 0;
 }
