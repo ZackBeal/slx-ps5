@@ -333,6 +333,11 @@ static void build_stubs(void) {
     memset(s + 8, 0, 4);
     memcpy(s + 12, &entry, 8);
   }
+#ifdef SLX_PS5
+  /* Split first (see protect_segments): a PROT_EXEC mprotect alone would flip
+   * the whole stub mapping's vm_map_entry to R-X without splitting it. */
+  if (mprotect(g_stubs, sz, PROT_READ)) die("split stubs");
+#endif
   if (mprotect(g_stubs, sz, PROT_READ | PROT_EXEC)) die("protect stubs");
 }
 
@@ -436,7 +441,17 @@ static void protect_segments(void) {
 #ifdef SLX_PS5
   /* PS5 pages are 16 KiB but the ELF's segments are 4 KiB aligned: give each 16 KiB
    * page the union of what its segments need. Only the pages where code and data meet
-   * end up RWX; pure code pages are RX; everything else stays RW. */
+   * end up RWX; pure code pages are RX; everything else stays RW.
+   * Why the PROT_READ mprotect before each PROT_EXEC one below: in
+   * ps5-payload-sdk, mprotect() with PROT_EXEC routes to
+   * kernel_set_vmem_protection(), which writes vm_map_entry->protection
+   * directly WITHOUT splitting the vm_map_entry. Without splitting first, a
+   * single mmap'd guest span with 0 shared RWX pages has its entire 34 MB
+   * vm_map_entry (including .data and .bss) turned R-X (non-writable).
+   * Calling mprotect(addr, len, PROT_READ) first (without PROT_EXEC) invokes
+   * real SYS_mprotect, which splits the vm_map_entry cleanly at
+   * [addr, addr+len) before PROT_EXEC is applied to only that isolated
+   * entry. */
   const uint64_t pg = 0x4000, npages = g_img.span / pg;
   uint8_t* need = calloc(npages, 1); /* bit 1: exec, bit 2: write */
   for (int i = 0; i < g_img.ehdr->e_phnum; ++i) {
@@ -451,6 +466,7 @@ static void protect_segments(void) {
     while (e < npages && need[e] == need[q]) ++e;
     if (need[q] & 1) {
       const int prot = PROT_READ | PROT_EXEC | (need[q] & 2 ? PROT_WRITE : 0);
+      if (mprotect(g_img.base + q * pg, (e - q) * pg, PROT_READ)) die("split pages");
       if (mprotect(g_img.base + q * pg, (e - q) * pg, prot)) die("protect pages");
       if (need[q] & 2) rwx += (unsigned)(e - q); else rx += (unsigned)(e - q);
     }
@@ -478,6 +494,145 @@ static void protect_segments(void) {
     if (e > a) mprotect(g_img.base + a, e - a, PROT_READ);
   }
 }
+
+/* PS5-only startup diagnostic for the guest's last writable (BSS) pages:
+ * logs the guest vmmap and probes the control/tail pages of the last
+ * writable non-exec PT_LOAD. It never repairs protections: a non-writable
+ * tail page is logged as a warning so a broken vm_map_entry split stays
+ * visible instead of being masked by a recovery mprotect. Each probe step
+ * is logged before the access (and slx_log flushes) so a fault still names
+ * the step that faulted. */
+#ifdef SLX_PS5
+static void check_guest_bss_pages(void) {
+  const uintptr_t base = (uintptr_t)g_img.base;
+  const uintptr_t span = (uintptr_t)g_img.span;
+  const uintptr_t end = base + span;
+  slx_log("guest map: base=0x%lx span=0x%lx end=0x%lx stubs=0x%lx", (unsigned long)base,
+          (unsigned long)span, (unsigned long)end, (unsigned long)(uintptr_t)g_stubs);
+  { /* vmmap entries overlapping [base, base + span + 0x10000) */
+    const uintptr_t vmmap_end = end + 0x10000;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
+    size_t sz = 0;
+    if (sysctl(mib, 4, 0, &sz, 0, 0) || !sz) {
+      slx_log("guest map: vmmap size failed (errno %d)", errno);
+    } else {
+      sz += sz / 4;
+      uint8_t* mb = (uint8_t*)malloc(sz);
+      if (!mb) {
+        slx_log("guest map: vmmap oom");
+      } else if (sysctl(mib, 4, mb, &sz, 0, 0)) {
+        slx_log("guest map: vmmap read failed (errno %d)", errno);
+        free(mb);
+      } else {
+        unsigned idx = 0;
+        for (size_t o = 0; o + sizeof(struct kinfo_vmentry) <= sz;) {
+          const struct kinfo_vmentry* e = (const struct kinfo_vmentry*)(mb + o);
+          if (e->kve_structsize <= 0) break;
+          o += (size_t)e->kve_structsize;
+          if (e->kve_start < vmmap_end && e->kve_end > base) {
+            const int prot = e->kve_protection; /* VM_PROT bits 1=r 2=w 4=x */
+            char protstr[4] = {prot & 1 ? 'r' : '-', prot & 2 ? 'w' : '-', prot & 4 ? 'x' : '-', 0};
+            slx_log("  guest-vmmap[%u] base=0x%lx size=0x%lx prot=%s", idx,
+                    (unsigned long)e->kve_start, (unsigned long)(e->kve_end - e->kve_start), protstr);
+            ++idx;
+          }
+        }
+        free(mb);
+      }
+    }
+  }
+  const Elf64_Phdr* p = 0; /* writable non-exec PT_LOAD with room for a word, highest end wins */
+  uint64_t best_end = 0;
+  for (int i = 0; i < g_img.ehdr->e_phnum; ++i) {
+    const Elf64_Phdr* cand = &g_img.phdr[i];
+    if (cand->p_type != PT_LOAD || !(cand->p_flags & PF_W) || (cand->p_flags & PF_X) || cand->p_memsz < 8)
+      continue;
+    if (!(cand->p_vaddr <= UINT64_MAX - cand->p_memsz)) continue;
+    const uint64_t cand_end = cand->p_vaddr + cand->p_memsz;
+    if (!p || cand_end > best_end) {
+      p = cand;
+      best_end = cand_end;
+    }
+  }
+  if (!p) {
+    slx_log("guest bss pages: no writable non-exec PT_LOAD segment with memsz >= 8");
+    return;
+  }
+  const uint64_t tail_end = p->p_vaddr + p->p_memsz;
+  const uint64_t tail_page = (tail_end - 1) & ~0x3fffull;
+  uint64_t ctrl_page = (p->p_vaddr + 0x3fff) & ~0x3fffull;
+  if (ctrl_page >= tail_page) ctrl_page = p->p_vaddr & ~0x3fffull;
+  const int tail_in_span = tail_page < g_img.span;
+  int tail_exec_overlap = 0; /* same 16 KiB page test as protect_segments */
+  for (int i = 0; i < g_img.ehdr->e_phnum; ++i) {
+    const Elf64_Phdr* x = &g_img.phdr[i];
+    if (x->p_type != PT_LOAD || !(x->p_flags & PF_X) || !x->p_memsz) continue;
+    const uint64_t first_page = x->p_vaddr & ~0x3fffull;
+    const uint64_t last_page = (x->p_vaddr + x->p_memsz - 1) & ~0x3fffull;
+    if (tail_page >= first_page && tail_page <= last_page) tail_exec_overlap = 1;
+  }
+  slx_log("guest bss pages: seg vaddr=0x%lx memsz=0x%lx tail_end=0x%lx tail_page=0x%lx ctrl_page=0x%lx in_span=%d exec_overlap=%d",
+          (unsigned long)p->p_vaddr, (unsigned long)p->p_memsz, (unsigned long)tail_end,
+          (unsigned long)tail_page, (unsigned long)ctrl_page, tail_in_span, tail_exec_overlap);
+  int ctrl_prot = kernel_get_vmem_protection(getpid(), (intptr_t)((uint64_t)base + ctrl_page), 0x4000);
+  int tail_prot = kernel_get_vmem_protection(getpid(), (intptr_t)((uint64_t)base + tail_page), 0x4000);
+  const int stubs_prot = kernel_get_vmem_protection(getpid(), (intptr_t)(uintptr_t)g_stubs, 0x4000);
+  slx_log("guest bss pages: prot ctrl=0x%lx:%d tail=0x%lx:%d stubs=0x%lx:%d", (unsigned long)(base + ctrl_page),
+          ctrl_prot, (unsigned long)(base + tail_page), tail_prot, (unsigned long)(uintptr_t)g_stubs, stubs_prot);
+  if (tail_in_span && !tail_exec_overlap && tail_prot >= 0 && !(tail_prot & PROT_WRITE)) {
+    slx_log("guest bss pages: WARNING tail page 0x%lx is not writable (prot=%d): "
+            "vm_map_entry split is broken, BSS writes to this page will fault",
+            (unsigned long)(base + tail_page), tail_prot);
+  }
+  if (ctrl_page >= p->p_vaddr && ctrl_page < g_img.span && ctrl_page + 4 <= tail_end && ctrl_page != tail_page) {
+    if (!(ctrl_prot > 0 && (ctrl_prot & PROT_READ))) {
+      slx_log("guest bss pages: skipping ctrl read/write (ctrl prot=%d)", ctrl_prot);
+    } else {
+      volatile uint32_t* ctrl_ptr = (volatile uint32_t*)(g_img.base + ctrl_page);
+      slx_log("guest bss pages: reading ctrl word at 0x%lx", (unsigned long)(base + ctrl_page));
+      const uint32_t v = *ctrl_ptr;
+      slx_log("guest bss pages: ctrl word at 0x%lx = 0x%x", (unsigned long)(base + ctrl_page), (unsigned)v);
+      if (ctrl_prot > 0 && (ctrl_prot & PROT_WRITE)) {
+        slx_log("guest bss pages: writing ctrl word at 0x%lx back", (unsigned long)(base + ctrl_page));
+        *ctrl_ptr = v;
+        slx_log("guest bss pages: ctrl word write ok");
+      } else {
+        slx_log("guest bss pages: skipping ctrl write (ctrl prot=%d)", ctrl_prot);
+      }
+    }
+  } else {
+    slx_log("guest bss pages: skipping ctrl probe (ctrl_page=0x%lx vaddr=0x%lx tail_page=0x%lx tail_end=0x%lx)",
+            (unsigned long)ctrl_page, (unsigned long)p->p_vaddr, (unsigned long)tail_page,
+            (unsigned long)tail_end);
+  }
+  {
+    uintptr_t tail_off = (tail_end - 8) & ~7ull;
+    if (tail_in_span && tail_off >= p->p_vaddr && tail_off >= tail_page && tail_off + 4 <= tail_end) {
+      if (!(tail_prot > 0 && (tail_prot & PROT_READ))) {
+        slx_log("guest bss pages: skipping tail read/write (tail prot=%d)", tail_prot);
+      } else {
+        volatile uint32_t* tail_ptr = (volatile uint32_t*)(g_img.base + tail_off);
+        slx_log("guest bss pages: reading tail BSS word at 0x%lx", (unsigned long)(base + tail_off));
+        const uint32_t v = *tail_ptr;
+        slx_log("guest bss pages: tail BSS word at 0x%lx = 0x%x", (unsigned long)(base + tail_off), (unsigned)v);
+        if (tail_prot > 0 && (tail_prot & PROT_WRITE)) {
+          slx_log("guest bss pages: writing tail BSS word at 0x%lx back", (unsigned long)(base + tail_off));
+          *tail_ptr = v;
+          slx_log("guest bss pages: tail BSS word write ok");
+        } else {
+          slx_log("guest bss pages: skipping tail write because tail page is non-writable (prot=%d)",
+                  tail_prot);
+        }
+      }
+    } else {
+      slx_log("guest bss pages: skipping tail probe (tail_off=0x%lx tail_page=0x%lx tail_end=0x%lx)",
+              (unsigned long)tail_off, (unsigned long)tail_page, (unsigned long)tail_end);
+    }
+  }
+}
+#else
+static void check_guest_bss_pages(void) {}
+#endif
 
 /* ------------------------------------------------------------------ threads */
 static __thread slx_tcb* t_cur;
@@ -612,6 +767,24 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
   p = cr_str(p, " fs=");
   p = cr_str(p, g_crash_tcb ? "guest\n" : "host\n");
   (void)!write(STDERR_FILENO, buf, (size_t)(p - buf));
+  { /* fault context the main line has no room for: mc addr/trapno/err + side depth */
+    char ebuf[256], *e = ebuf;
+    e = cr_str(e, "  ctx: mc_addr=0x");
+    e = cr_hex(e, regs.mc_addr);
+    e = cr_str(e, " trapno=0x");
+    e = cr_hex_trim(e, regs.trapno);
+    e = cr_str(e, " err=0x");
+    e = cr_hex_trim(e, regs.err);
+    e = cr_str(e, " depth=");
+    if (g_crash_tcb) {
+      e = cr_str(e, "0x");
+      e = cr_hex_trim(e, (uint64_t)g_crash_tcb->depth);
+    } else {
+      e = cr_str(e, "n/a");
+    }
+    *e++ = '\n';
+    (void)!write(STDERR_FILENO, ebuf, (size_t)(e - ebuf));
+  }
   { /* module lookup for rip: tells us which host .sprx owns the fault site. */
     const uintptr_t rip = (uintptr_t)regs.rip;
     const char* name = 0; uintptr_t off = 0;
@@ -623,6 +796,16 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
       q = cr_hex_trim(q, off);
       *q++ = '\n';
       (void)!write(STDERR_FILENO, mbuf, (size_t)(q - mbuf));
+    } else {
+      const uintptr_t gb = slx_guest_base();
+      const size_t gs = slx_guest_size();
+      if (gs && rip >= gb && rip - gb < gs) {
+        char mbuf[256], *q = mbuf;
+        q = cr_str(q, "  rip in soloist+0x");
+        q = cr_hex_trim(q, rip - gb);
+        *q++ = '\n';
+        (void)!write(STDERR_FILENO, mbuf, (size_t)(q - mbuf));
+      }
     }
   }
   if (g_crash_tcb) {
@@ -951,6 +1134,7 @@ int main(int argc, char** argv) {
     if (error) slx_log("trace import dictionary failed (errno %d)", error);
   }
   protect_segments();
+  check_guest_bss_pages();
 #ifdef SLX_PS5
   if (getenv("SLX_BENCH")) { /* cost of the per-call pieces on this console */
     struct timespec t0, t1;

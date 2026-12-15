@@ -17,9 +17,13 @@
 enum {
   OFF_RDI = 72, OFF_RSI = 80, OFF_RDX = 88, OFF_RCX = 96,
   OFF_R8 = 104, OFF_R9 = 112, OFF_RAX = 120, OFF_RBX = 128,
-  OFF_RBP = 136, OFF_R10 = 144, OFF_R11 = 152, OFF_ADDR = 200,
-  OFF_RIP = 224, OFF_RSP = 248,
+  OFF_RBP = 136, OFF_R10 = 144, OFF_R11 = 152, OFF_TRAPNO = 192,
+  OFF_ADDR = 200, OFF_ERR = 216, OFF_RIP = 224, OFF_RSP = 248,
 };
+
+static void put_u32_le(unsigned char* buf, unsigned off, uint32_t v) {
+  for (int i = 0; i < 4; ++i) buf[off + i] = (unsigned char)(v >> (i * 8));
+}
 
 static void put_u64_le(unsigned char* buf, unsigned off, uint64_t v) {
   for (int i = 0; i < 8; ++i) buf[off + i] = (unsigned char)(v >> (i * 8));
@@ -38,7 +42,9 @@ static void fill_ps5(unsigned char* buf) {
   put_u64_le(buf, OFF_RBP, 0x9999999999999009ull);
   put_u64_le(buf, OFF_R10, 0xaaaaaaaaaaaaaaaaull);
   put_u64_le(buf, OFF_R11, 0xbbbbbbbbbbbbbbbull);
+  put_u32_le(buf, OFF_TRAPNO, 0x0000000cu);
   put_u64_le(buf, OFF_ADDR, 0xcccccccccccccc0cull);
+  put_u64_le(buf, OFF_ERR, 0x123456789abcdef6ull);
   put_u64_le(buf, OFF_RIP, 0xdddddddddddddd0dull);
   put_u64_le(buf, OFF_RSP, 0xeeeeeeeeeeeeee0eull);
 }
@@ -57,6 +63,8 @@ static void check_ps5(const slx_crash_regs* r) {
   assert(r->r10 == 0xaaaaaaaaaaaaaaaaull);
   assert(r->r11 == 0xbbbbbbbbbbbbbbbull);
   assert(r->mc_addr == 0xcccccccccccccc0cull);
+  assert(r->trapno == 0x0000000cu);
+  assert(r->err == 0x123456789abcdef6ull);
   assert(r->rip == 0xdddddddddddddd0dull);
   assert(r->rsp == 0xeeeeeeeeeeeeee0eull);
 }
@@ -67,6 +75,7 @@ static void check_zeroed(const slx_crash_regs* r) {
   assert(r->rcx == 0 && r->rdx == 0 && r->rdi == 0 && r->rsi == 0);
   assert(r->r8 == 0 && r->r9 == 0 && r->r10 == 0 && r->r11 == 0);
   assert(r->rbp == 0 && r->mc_addr == 0);
+  assert(r->trapno == 0 && r->err == 0);
 }
 
 int main(void) {
@@ -85,6 +94,7 @@ int main(void) {
   assert(slx_decode_ucontext(NULL, &r) == 0);
   check_zeroed(&r);
   assert(slx_decode_ucontext(dummy, NULL) == 0);
+  assert(slx_read_u32_le(NULL) == 0);
   assert(slx_read_u64_le(NULL) == 0);
 
   /* Byte-wise little-endian reader: byte order and unaligned access. */
@@ -93,6 +103,9 @@ int main(void) {
   assert(slx_read_u64_le(le) == 0x0807060504030201ull);
   assert(slx_read_u64_le(le + 1) == 0x8108070605040302ull);
   assert(slx_read_u64_le(le + 3) == 0x8382810807060504ull);
+  assert(slx_read_u32_le(le) == 0x04030201u);
+  assert(slx_read_u32_le(le + 1) == 0x05040302u);
+  assert(slx_read_u32_le(le + 3) == 0x07060504u);
 
   /* Full PS5 buffer, uc_mcontext at byte 64: every field decodes. */
   fill_ps5(buf);
@@ -141,6 +154,8 @@ int main(void) {
   uc.uc_mcontext.gregs[REG_R11] = (greg_t)0x1000 + 11;
   uc.uc_mcontext.gregs[REG_RBP] = (greg_t)0x1000 + 9;
   uc.uc_mcontext.gregs[REG_CR2] = (greg_t)0x1000 + 12;
+  uc.uc_mcontext.gregs[REG_TRAPNO] = (greg_t)0x0000000c;
+  uc.uc_mcontext.gregs[REG_ERR] = (greg_t)0x123456789abcdef6ull;
   assert(slx_decode_ucontext(&uc, &r) == 1);
   assert(r.valid == 1);
   assert(r.rip == (uint64_t)(0x1000 + 13) && r.rsp == (uint64_t)(0x1000 + 14));
@@ -150,6 +165,8 @@ int main(void) {
   assert(r.r8 == (uint64_t)(0x1000 + 5) && r.r9 == (uint64_t)(0x1000 + 6));
   assert(r.r10 == (uint64_t)(0x1000 + 10) && r.r11 == (uint64_t)(0x1000 + 11));
   assert(r.rbp == (uint64_t)(0x1000 + 9) && r.mc_addr == (uint64_t)(0x1000 + 12));
+  assert(r.trapno == 0x0000000cu);
+  assert(r.err == 0x123456789abcdef6ull);
 #endif
 
   puts("crash_ctx_test: ok");
