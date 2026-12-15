@@ -36,6 +36,7 @@
 #include <machine/sysarch.h>
 #endif
 
+#include "crash_ctx.h"
 #include "slx.h"
 #include "trace_session.h"
 #ifdef SLX_PS5
@@ -45,12 +46,12 @@
 #include "shims.h"
 
 #ifndef SLX_VERSION
-#define SLX_VERSION "v1.0.6-beta.4"
+#define SLX_VERSION "v1.0.6-beta.5"
 #endif
 
 /* ------------------------------------------------------------------ logging */
 int slx_verbose;
-int slx_shadow_sync_enabled; /* shadow_sync.h: opt-in via SLX_SHADOW_SYNC */
+int slx_shadow_sync_enabled = 1; /* shadow_sync.h: on by default, opt out via SLX_SHADOW_SYNC=0 */
 volatile int slx_fs_switch_err; /* tramp.S stores a failed sysarch errno here */
 /* Guarded against inter-line interleaving: without this, fprintf+vfprintf+fputc
  * races other threads' triplets, mangling the log (seen in shadow_sync tests). */
@@ -100,8 +101,9 @@ static unsigned g_nmodules;
  *    and coalesced by consecutive same path for named modules; anonymous
  *    entries stay separate.
  * dl_iterate_phdr builds on PS5 but isn't linked in -lkernel.
- * g_modules order is lookup priority (module_lookup takes the first hit):
- * exact named VMMAP modules, then probe windows, then anonymous segments. */
+ * module_lookup scans all entries and picks the nearest preceding base
+ * among named entries (probe windows overlap), falling back to the
+ * nearest preceding anonymous entry only if no named entry matches. */
 #define SLX_VMMAP_LOG_MAX 128
 static void module_store(uintptr_t base, uintptr_t end, const char* name) {
   if (g_nmodules >= SLX_MODMAP_MAX || !base || end <= base) return;
@@ -209,16 +211,29 @@ static void log_module_map(void) {
             (unsigned long)(g_modules[i].end - g_modules[i].base));
   }
 }
-/* Signal-safe: linear scan of snapshot. Returns 1 and fills out on hit. */
+/* Signal-safe: linear scan of snapshot. Probes use overlapping 16 MiB
+ * windows, so a first hit can name the wrong module: pick the smallest
+ * addr - base among matching non-[anon] entries, and use [anon] only if
+ * no named entry matches. Returns 1 and fills out on hit. */
 static int module_lookup(uintptr_t addr, const char** out_name, uintptr_t* out_off) {
+  const slx_module* best = 0;
+  const slx_module* best_anon = 0;
+  uintptr_t best_off = 0, best_anon_off = 0;
   for (unsigned i = 0; i < g_nmodules; ++i) {
-    if (addr >= g_modules[i].base && addr < g_modules[i].end) {
-      *out_name = g_modules[i].name;
-      *out_off = addr - g_modules[i].base;
-      return 1;
+    const slx_module* m = &g_modules[i];
+    if (addr < m->base || addr >= m->end) continue;
+    const uintptr_t off = addr - m->base;
+    if (slx_streq(m->name, "[anon]")) {
+      if (!best_anon || off < best_anon_off) { best_anon = m; best_anon_off = off; }
+    } else if (!best || off < best_off) {
+      best = m; best_off = off;
     }
   }
-  return 0;
+  if (!best) { best = best_anon; best_off = best_anon_off; }
+  if (!best) return 0;
+  *out_name = best->name;
+  *out_off = best_off;
+  return 1;
 }
 #else
 static void log_module_map(void) {}
@@ -565,37 +580,40 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
    * stdio-based report hung mid-call on PS5 when the kernel delivers sig=0
    * (seen live 2026-12-13 and in issue #1 reporter logs), after which the
    * faulting instruction re-executed forever and the console needed a reboot.
-   * The register values here come straight from uc->uc_mcontext via plain
-   * stores into a stack buffer; the nested-call history, caller RAs and errno
+   * The register values come from slx_decode_ucontext (crash_ctx.h): on PS5
+   * the SDK mc_* offsets are wrong by 48 bytes (the kernel uc_mcontext starts
+   * at byte 64 of the ucontext_t, not 16), so the PS5 path reads the verified
+   * live offsets byte by byte. The nested-call history, caller RAs and errno
    * are already in trace.txt from trace_session_crash. */
   (void)trace_session_crash(sig, si ? (uintptr_t)si->si_addr : 0, (uintptr_t)ucv);
-  ucontext_t* uc = ucv;
-  char buf[256], *p = buf;
+  slx_crash_regs regs;
+  (void)slx_decode_ucontext(ucv, &regs);
+  char buf[384], *p = buf;
   p = cr_str(p, "[slx] CRASH sig=");
   p = cr_dec(p, sig);
   p = cr_str(p, " addr=0x");
   p = cr_hex(p, si ? (uint64_t)(uintptr_t)si->si_addr : 0);
   p = cr_str(p, " rip=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rip : 0);
+  p = cr_hex(p, regs.rip);
   p = cr_str(p, " rsp=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rsp : 0);
+  p = cr_hex(p, regs.rsp);
   p = cr_str(p, " rax=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rax : 0);
+  p = cr_hex(p, regs.rax);
   p = cr_str(p, " rbx=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rbx : 0);
+  p = cr_hex(p, regs.rbx);
   p = cr_str(p, " rcx=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rcx : 0);
+  p = cr_hex(p, regs.rcx);
   p = cr_str(p, " rdx=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rdx : 0);
+  p = cr_hex(p, regs.rdx);
   p = cr_str(p, " rdi=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rdi : 0);
+  p = cr_hex(p, regs.rdi);
   p = cr_str(p, " rsi=0x");
-  p = cr_hex(p, uc ? (uint64_t)uc->uc_mcontext.mc_rsi : 0);
+  p = cr_hex(p, regs.rsi);
   p = cr_str(p, " fs=");
   p = cr_str(p, g_crash_tcb ? "guest\n" : "host\n");
   (void)!write(STDERR_FILENO, buf, (size_t)(p - buf));
   { /* module lookup for rip: tells us which host .sprx owns the fault site. */
-    const uintptr_t rip = uc ? (uintptr_t)uc->uc_mcontext.mc_rip : 0;
+    const uintptr_t rip = (uintptr_t)regs.rip;
     const char* name = 0; uintptr_t off = 0;
     if (rip && module_lookup(rip, &name, &off)) {
       char mbuf[256], *q = mbuf;
@@ -627,7 +645,7 @@ void slx_crash_report(int sig, siginfo_t* si, void* ucv) {
       q = cr_str(q, "  side[");
       q = cr_dec(q, (int)slot);
       q = cr_str(q, "] import=");
-      while (*name && q < sbuf + sizeof sbuf - 80) *q++ = *name++;
+      while (*name && q < sbuf + sizeof sbuf - 96) *q++ = *name++;
       q = cr_str(q, " host=0x");
       q = cr_hex(q, host);
       q = cr_str(q, " guest_RA=0x");
@@ -842,7 +860,8 @@ static void wait_for_supervisor(void) {
 #endif
 
 /* Env flags are opt-in: only "1"/"true"/"yes" (any case) enable them;
- * unset, empty, "0"/"false"/"no" and anything else leave them off. */
+ * unset, empty, "0"/"false"/"no" and anything else leave them off.
+ * SLX_SHADOW_SYNC is the exception: unset or empty leaves it on (see main). */
 static int env_truthy(const char* v) {
   return v && (!strcasecmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "yes"));
 }
@@ -876,17 +895,26 @@ int main(int argc, char** argv) {
     return 2;
   }
   slx_verbose = getenv("SLX_VERBOSE") != NULL;
-  slx_shadow_sync_enabled = env_truthy(getenv("SLX_SHADOW_SYNC"));
-  if (slx_shadow_sync_enabled) slx_log("shadow sync: enabled (SLX_SHADOW_SYNC)");
+  {
+    const char* shadow = getenv("SLX_SHADOW_SYNC");
+    const int shadow_set = shadow && *shadow;
+    slx_shadow_sync_enabled = shadow_set ? env_truthy(shadow) : 1;
+    slx_log("shadow sync: %s (%s)", slx_shadow_sync_enabled ? "enabled" : "disabled",
+            shadow_set ? "SLX_SHADOW_SYNC" : "default");
+  }
   if (getenv("SLX_SLOWCALLS")) slx_slow_ns = (int64_t)(atof(getenv("SLX_SLOWCALLS")) * 1e6);
   if (getenv("SLX_TRACE")) slx_trace_to(getenv("SLX_TRACE"));
 #ifdef SLX_PS5
   {
     const char* crash = getenv("SLX_CRASH_HANDLER");
-    int crash_on = crash ? env_truthy(crash) : slx_shadow_sync_enabled;
-    if (!crash && slx_shadow_sync_enabled)
-      slx_log("shadow sync: enabling crash handler (SLX_CRASH_HANDLER unset)");
-    if (crash_on || getenv("SLX_TRACE")) install_crash_handlers();
+    const char* trace = getenv("SLX_TRACE");
+    const int crash_set = crash && *crash;
+    const int trace_on = trace && *trace;
+    const int crash_on = crash_set ? env_truthy(crash) : (slx_shadow_sync_enabled || trace_on);
+    if (!crash_set && crash_on)
+      slx_log("crash handler: enabled (%s)",
+              slx_shadow_sync_enabled ? "shadow sync default" : "SLX_TRACE");
+    if (crash_on) install_crash_handlers();
   }
 #else
   install_crash_handlers();

@@ -6,3 +6,5 @@ dist/
 /slx
 /tests/trace_test
 /tests/shadow_sync_test
+/tests/crash_ctx_test
+/tests/crash_ctx_ps5_test

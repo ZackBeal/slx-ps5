@@ -3,9 +3,9 @@
 #pragma once
 #include <stdint.h>
 
-/* Shadow host objects for guest pthread sync objects (opt-in, beta.5
- * pre-staging). The guest object keeps its glibc bytes; every operation is
- * redirected to a host object keyed by the guest address.
+/* Shadow host objects for guest pthread sync objects (enabled by default;
+ * opt out with SLX_SHADOW_SYNC=0). The guest object keeps its glibc bytes;
+ * every operation is redirected to a host object keyed by the guest address.
  *
  * guest_bytes for shadow_get_or_insert (first-use creation only):
  *  - SHADOW_MUTEX: 40 readable bytes of the guest pthread_mutex_t. The
@@ -30,7 +30,7 @@
  * On failure shadow_get_or_insert returns NULL with errno set. */
 typedef enum { SHADOW_MUTEX, SHADOW_COND, SHADOW_RWLOCK } shadow_kind;
 
-extern int slx_shadow_sync_enabled; /* slx.c: 0 unless SLX_SHADOW_SYNC is set */
+extern int slx_shadow_sync_enabled; /* slx.c: 1 by default; SLX_SHADOW_SYNC=0 disables it */
 
 void* shadow_get(shadow_kind kind, uintptr_t guest_key);
 void* shadow_get_or_insert(shadow_kind kind, uintptr_t guest_key, const void* guest_bytes);
