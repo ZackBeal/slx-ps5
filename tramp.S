@@ -47,12 +47,26 @@ slx_import_entry:
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
         syscall                         /* FreeBSD: CF set + rax=errno on failure */
-        jnc 1f
-        mov %eax, slx_fs_switch_err(%rip)
-1:
-        sub $8, %rsp                    /* 8 pushes after the call: realign to 16 */
+        jc .Lbad_fs_switch
+        sub $136, %rsp                  /* align stack for call + save xmm0..xmm7 */
+        movaps %xmm0, 0(%rsp)
+        movaps %xmm1, 16(%rsp)
+        movaps %xmm2, 32(%rsp)
+        movaps %xmm3, 48(%rsp)
+        movaps %xmm4, 64(%rsp)
+        movaps %xmm5, 80(%rsp)
+        movaps %xmm6, 96(%rsp)
+        movaps %xmm7, 112(%rsp)
         call slx_pre_call               /* host side: errno in, bookkeeping */
-        add $8, %rsp
+        movaps 0(%rsp), %xmm0
+        movaps 16(%rsp), %xmm1
+        movaps 32(%rsp), %xmm2
+        movaps 48(%rsp), %xmm3
+        movaps 64(%rsp), %xmm4
+        movaps 80(%rsp), %xmm5
+        movaps 96(%rsp), %xmm6
+        movaps 112(%rsp), %xmm7
+        add $136, %rsp
         pop %r11
         pop %r9
         pop %r8
@@ -75,6 +89,8 @@ slx_import_return:
         movdqu %xmm1, 16(%rsp)
         mov %rax, %rdi                  /* return value, for tracing */
         call slx_post_call              /* returns guest TCB; errno out */
+        test %rax, %rax
+        jz .Lbad_side_depth
         mov T_DEPTH(%rax), %rcx
         test %rcx, %rcx
         jz .Lbad_side_depth
@@ -88,9 +104,7 @@ slx_import_return:
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
         syscall                         /* FreeBSD: CF set + rax=errno on failure */
-        jnc 1f
-        mov %eax, slx_fs_switch_err(%rip)
-1:
+        jc .Lbad_fs_switch
         movdqu (%rsp), %xmm0
         movdqu 16(%rsp), %xmm1
         add $40, %rsp
@@ -101,6 +115,11 @@ slx_import_return:
 /* Stop before an out-of-bounds side-stack access. SIGILL uses the existing
  * crash handler whether the failure happened with guest or host FS. */
 .Lbad_side_depth:
+        ud2
+
+/* A failed %fs switch leaves us in the wrong address space: fail closed. */
+.Lbad_fs_switch:
+        mov %eax, slx_fs_switch_err(%rip)
         ud2
 
 /* uint64_t slx_call_guest(void* fn, void* tcb, uint64_t a, b, c, d)
@@ -123,6 +142,7 @@ slx_call_guest:
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
         syscall
+        jc .Lbad_fs_switch
         mov %r13, %rdi
         mov %r14, %rsi
         mov %r15, %rdx
@@ -134,6 +154,7 @@ slx_call_guest:
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
         syscall
+        jc .Lbad_fs_switch
         mov %r13, %rax
         add $16, %rsp
         pop %r15
@@ -162,6 +183,7 @@ slx_call_guest5:
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
         syscall
+        jc .Lbad_fs_switch
         mov %r13, %rdi
         mov %r14, %rsi
         mov %r15, %rdx
@@ -174,6 +196,7 @@ slx_call_guest5:
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
         syscall
+        jc .Lbad_fs_switch
         mov %r13, %rax
         add $16, %rsp
         pop %r15
@@ -192,6 +215,7 @@ slx_enter_guest:
         mov $AMD64_SET_FSBASE, %edi
         mov $SYS_sysarch, %eax
         syscall
+        jc .Lbad_fs_switch
         mov %r12, %rsp
         xor %edx, %edx                  /* rtld_fini = NULL */
         xor %ebp, %ebp

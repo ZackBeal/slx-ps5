@@ -15,6 +15,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +49,7 @@
 #endif
 #include "slx.h"
 #include "shims.h"
+#include "trace_session.h"
 
 const uint64_t* slx_auxv;
 
@@ -129,21 +132,50 @@ static int s___cxa_atexit(void* fn, void* arg, void* dso) {
 static int s_atexit(void* fn) { return s___cxa_atexit(fn, 0, 0); }
 static void s___cxa_finalize(void* dso) { (void)dso; }
 
+/* Called only by s_exit(), which elects the single owner. */
 static void run_exit_handlers(void) {
   slx_tcb* t = slx_cur();
-  while (g_natexit > 0) {
-    atexit_ent e = g_atexit[--g_natexit];
+  for (;;) {
+    /* Pop under the lock, run the handler without it: a guest handler may call atexit(). */
+    pthread_mutex_lock(&g_atexit_mx);
+    if (g_natexit <= 0) {
+      pthread_mutex_unlock(&g_atexit_mx);
+      break;
+    }
+    const atexit_ent e = g_atexit[--g_natexit];
+    pthread_mutex_unlock(&g_atexit_mx);
     slx_call_guest(e.fn, t, (uint64_t)(uintptr_t)e.arg, 0, 0, 0);
   }
   for (size_t i = g_img.fini_count; i-- > 0;)
     if (g_img.fini_array[i] && g_img.fini_array[i] != (void*)-1) slx_call_guest(g_img.fini_array[i], t, 0, 0, 0, 0);
 }
+/* Exit ownership: the first caller runs the atexit and fini handlers, then _exit()s. A second
+ * call from the same thread (a handler calling exit) exits at once. A call from any other thread
+ * parks until the owner ends the process. */
+static pthread_mutex_t g_exit_mx = PTHREAD_MUTEX_INITIALIZER;
+static int g_exit_started;
+static pthread_t g_exit_owner;
 static void s_exit(int code) {
-  slx_log("guest exit(%d)", code);
-  slx_on_clean_exit();
-  run_exit_handlers();
-  fflush(0);
-  _exit(code);
+  pthread_mutex_lock(&g_exit_mx);
+  if (!g_exit_started) {
+    g_exit_started = 1;
+    g_exit_owner = pthread_self();
+    pthread_mutex_unlock(&g_exit_mx);
+    slx_log("guest exit(%d)", code);
+    run_exit_handlers();
+    /* After the handlers: a hung destructor must not delete slx.pid and blind sr-launch. */
+    slx_on_clean_exit();
+    fflush(0);
+    _exit(code);
+  }
+  if (pthread_equal(g_exit_owner, pthread_self())) {
+    pthread_mutex_unlock(&g_exit_mx);
+    slx_on_clean_exit();
+    fflush(0);
+    _exit(code);
+  }
+  pthread_mutex_unlock(&g_exit_mx);
+  for (;;) pause();
 }
 static void s__exit(int code) {
   slx_log("guest _exit(%d)", code);
@@ -151,10 +183,12 @@ static void s__exit(int code) {
   _exit(code);
 }
 static void s_abort(void) {
+  trace_session_crash(SIGABRT, 0, 0);
   slx_log("guest abort()");
   _exit(134);
 }
 static void s___stack_chk_fail(void) {
+  trace_session_crash(SIGABRT, 0, 0);
   slx_log("guest stack protector tripped");
   _exit(134);
 }
@@ -392,7 +426,6 @@ static const slx_shim k_passthrough[] = {
     {"rename", (void*)rename},
     {"chdir", (void*)chdir},
     {"getcwd", (void*)getcwd},
-    {"dup", (void*)dup},
     {"isatty", (void*)isatty},
     {"fsync", (void*)fsync},
     {"fdatasync", (void*)fdatasync},

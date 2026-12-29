@@ -56,20 +56,62 @@ volatile int slx_fs_switch_err; /* tramp.S stores a failed sysarch errno here */
 /* Guarded against inter-line interleaving: without this, fprintf+vfprintf+fputc
  * races other threads' triplets, mangling the log (seen in shadow_sync tests). */
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct timespec g_log_mono_start;
+static int g_log_mono_started;
 void slx_log(const char* fmt, ...) {
   const int fe = slx_fs_switch_err;
   va_list ap;
   va_start(ap, fmt);
   pthread_mutex_lock(&g_log_mu);
+  if (!g_log_mono_started) {
+    if (clock_gettime(CLOCK_MONOTONIC, &g_log_mono_start) != 0) {
+      g_log_mono_start.tv_sec = 0;
+      g_log_mono_start.tv_nsec = 0;
+    }
+    g_log_mono_started = 1;
+  }
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) now = g_log_mono_start;
+  int64_t elapsed_ms = (int64_t)(now.tv_sec - g_log_mono_start.tv_sec) * 1000 +
+                       (int64_t)(now.tv_nsec - g_log_mono_start.tv_nsec) / 1000000;
+  if (elapsed_ms < 0) elapsed_ms = 0;
+  const long long sec = (long long)(elapsed_ms / 1000);
+  const long long ms = (long long)(elapsed_ms % 1000);
   if (fe) { /* emitted once, at the next regular log call after the failure */
     static int reported;
-    if (fe != reported) { reported = fe; fprintf(stderr, "[slx] fs-switch err=%d\n", fe); }
+    if (fe != reported) { reported = fe; fprintf(stderr, "[slx] [+%lld.%03lld] fs-switch err=%d\n", sec, ms, fe); }
   }
-  fprintf(stderr, "[slx] ");
+  fprintf(stderr, "[slx] [+%lld.%03lld] ", sec, ms);
   vfprintf(stderr, fmt, ap);
   fputc('\n', stderr);
   pthread_mutex_unlock(&g_log_mu);
   va_end(ap);
+}
+/* One startup wall-clock alignment line; subsequent slx_log lines carry the
+ * monotonic [+sec.ms] timestamp relative to the first log call. */
+static void log_startup_header(void) {
+  const time_t now = time(0);
+  struct tm tmv;
+  char wbuf[64];
+  if (localtime_r(&now, &tmv) && strftime(wbuf, sizeof wbuf, "%Y-%m-%d %H:%M:%S", &tmv))
+    slx_log("startup wall=%s epoch=%lld pid=%d", wbuf, (long long)now, (int)getpid());
+  else
+    slx_log("startup wall_epoch=%lld pid=%d", (long long)now, (int)getpid());
+}
+
+static int64_t mono_ms_now(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Debug diagnostics: SLX_VERBOSE at boot, or the one-shot TTL armed by
+ * SLX_DIR/debug.txt. shadow_sync.c per-object logs stay gated on boot
+ * slx_verbose only (no lookup cost on the sync hot path). */
+static atomic_llong g_slx_debug_until_ms;
+static int slx_debug_active(void) {
+  const int64_t until = atomic_load_explicit(&g_slx_debug_until_ms, memory_order_relaxed);
+  return slx_verbose || (until > 0 && mono_ms_now() < until);
 }
 
 /* ------------------------------------------------------------------ guest image */
@@ -131,12 +173,12 @@ static void log_module_map(void) {
     const char* name = kDynlibNames[i];
     uint32_t h = 0;
     if (kernel_dynlib_handle(getpid(), name, &h)) {
-      if (slx_verbose) slx_log("  dynlib: %s not found", name);
+      if (slx_debug_active()) slx_log("  dynlib: %s not found", name);
       continue;
     }
     const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(getpid(), h);
     if (!base) {
-      if (slx_verbose) slx_log("  dynlib: %s no mapbase", name);
+      if (slx_debug_active()) slx_log("  dynlib: %s no mapbase", name);
       continue;
     }
     /* Probe-window only (see header comment): real sizes are unknown. */
@@ -351,7 +393,24 @@ void* slx_find_raw(const char* name) {
 static pthread_mutex_t g_stub_mx = PTHREAD_MUTEX_INITIALIZER;
 void* slx_stub_for(const char* name, void* host_fn) {
   pthread_mutex_lock(&g_stub_mx);
-  const int i = import_index(strdup(name));
+  for (int i = 0; i < g_nimports; ++i) {
+    if (!slx_streq(slx_import_name[i], name)) continue;
+    if (slx_impl[i] != host_fn)
+      __atomic_store_n(&slx_impl[i], host_fn, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_stub_mx);
+    return stub_addr(i);
+  }
+  if (g_nimports >= SLX_MAX_IMPORTS) {
+    pthread_mutex_unlock(&g_stub_mx);
+    return 0;
+  }
+  char* dup = strdup(name);
+  if (!dup) {
+    pthread_mutex_unlock(&g_stub_mx);
+    return 0;
+  }
+  const int i = g_nimports++;
+  slx_import_name[i] = dup;
   slx_impl[i] = host_fn;
   pthread_mutex_unlock(&g_stub_mx);
   return stub_addr(i);
@@ -429,7 +488,7 @@ static void relocate(void) {
   for (int i = 0; i < g_nimports; ++i) unimpl += slx_impl[i] == (void*)unimplemented;
   slx_log("relocated: %u relative, %u symbolic; %d imports (%d not implemented yet)", nrel, nsym,
           g_nimports, unimpl);
-  if (slx_verbose)
+  if (slx_debug_active())
     for (int i = 0; i < g_nimports; ++i)
       if (slx_impl[i] == (void*)unimplemented) slx_log("  todo: %s", slx_import_name[i]);
 }
@@ -637,16 +696,25 @@ static void check_guest_bss_pages(void) {}
 /* ------------------------------------------------------------------ threads */
 static __thread slx_tcb* t_cur;
 #define MAX_TCBS 1024
-static slx_tcb* volatile g_tcbs[MAX_TCBS];
+_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "lock-free atomics required for the TCB registry");
+/* Lock-free registry: read from async signal / crash context (crash_handler and
+ * slx_tcb_from_fsbase), so no mutex is used. */
+static _Atomic(slx_tcb*) g_tcbs[MAX_TCBS];
 slx_tcb* slx_tcb_from_fsbase(uint64_t fsbase) {
-  for (int i = 0; i < MAX_TCBS; ++i)
-    if ((uint64_t)(uintptr_t)g_tcbs[i] == fsbase && fsbase) return g_tcbs[i];
+  if (!fsbase) return 0;
+  for (int i = 0; i < MAX_TCBS; ++i) {
+    slx_tcb* t = atomic_load_explicit(&g_tcbs[i], memory_order_acquire);
+    if (t && (uint64_t)(uintptr_t)t == fsbase) return t;
+  }
   return 0;
 }
 void slx_free_tcb(slx_tcb* t) {
+  if (!t) return;
   trace_session_retire(t->trace);
-  for (int i = 0; i < MAX_TCBS; ++i)
-    if (g_tcbs[i] == t) g_tcbs[i] = 0;
+  for (int i = 0; i < MAX_TCBS; ++i) {
+    slx_tcb* cur = atomic_load_explicit(&g_tcbs[i], memory_order_acquire);
+    if (cur == t) atomic_store_explicit(&g_tcbs[i], (slx_tcb*)0, memory_order_release);
+  }
   if (t_cur == t) t_cur = 0;
   free(t->block);
 }
@@ -661,11 +729,27 @@ uint64_t slx_host_fsbase(void) {
 }
 
 slx_tcb* slx_new_tcb(void) {
-  const size_t tls = (g_img.tls_memsz + g_img.tls_align - 1) & ~(g_img.tls_align - 1);
-  uint8_t* blk = aligned_alloc(64, tls + sizeof(slx_tcb) + 64);
-  memset(blk, 0, tls + sizeof(slx_tcb) + 64);
-  slx_tcb* t = (slx_tcb*)(blk + tls);
-  memcpy((uint8_t*)t - tls, g_img.tls_image, g_img.tls_filesz);
+  if (g_img.tls_filesz > g_img.tls_memsz) die("tls filesz > memsz");
+  size_t tls_align = (size_t)g_img.tls_align;
+  if (!tls_align) tls_align = 1;
+  if (tls_align & (tls_align - 1)) die("bad tls align");
+  if (g_img.tls_memsz > (uint64_t)(SIZE_MAX - (tls_align - 1))) die("tls size overflow");
+  /* Variant II TLS: the static TLS block starts tls_off bytes below the TCB,
+   * and the linker's displacement is roundup(tls_memsz, tls_align). */
+  const size_t tls_off =
+      ((size_t)g_img.tls_memsz + (tls_align - 1)) & ~(tls_align - 1);
+  const size_t align = tls_align > 64 ? tls_align : 64;
+  if (tls_off > SIZE_MAX - (align - 1)) die("tcb size overflow");
+  const size_t tcb_off = (tls_off + (align - 1)) & ~(align - 1);
+  if (tcb_off > SIZE_MAX - sizeof(slx_tcb) ||
+      SIZE_MAX - tcb_off - sizeof(slx_tcb) < align - 1)
+    die("tcb size overflow");
+  const size_t total = (tcb_off + sizeof(slx_tcb) + (align - 1)) & ~(align - 1);
+  uint8_t* blk = aligned_alloc(align, total);
+  if (!blk) return 0;
+  memset(blk, 0, total);
+  slx_tcb* t = (slx_tcb*)(blk + tcb_off);
+  if (g_img.tls_filesz) memcpy((uint8_t*)t - tls_off, g_img.tls_image, g_img.tls_filesz);
   t->self = t;
   t->self2 = t;
   arc4random_buf(&t->stack_guard, sizeof t->stack_guard);
@@ -675,9 +759,23 @@ slx_tcb* slx_new_tcb(void) {
   t->block = blk;
   t->trace = trace_session_register();
   t_cur = t;
+  int inserted = 0;
   for (int i = 0; i < MAX_TCBS; ++i) {
     slx_tcb* z = 0;
-    if (__atomic_compare_exchange_n(&g_tcbs[i], &z, t, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+    if (atomic_compare_exchange_strong_explicit(&g_tcbs[i], &z, t, memory_order_acq_rel,
+                                                memory_order_relaxed)) {
+      inserted = 1;
+      break;
+    }
+  }
+  if (!inserted) {
+    static atomic_int log_full;
+    if (atomic_exchange_explicit(&log_full, 1, memory_order_relaxed) == 0)
+      slx_log("slx: TCB registry full (%d slots)", MAX_TCBS);
+    if (t_cur == t) t_cur = 0;
+    trace_session_retire(t->trace);
+    free(blk);
+    return 0;
   }
   return t;
 }
@@ -882,8 +980,11 @@ extern void slx_enter_guest(void* entry, void* tcb, void* sp) __attribute__((nor
 static void start_guest(int argc, char** argv) {
   /* Linux process stack: argc, argv..., NULL, envp..., NULL, auxv pairs, AT_NULL */
   const size_t stack_size = 8u << 20;
-  uint8_t* stk = mmap(0, stack_size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+  const long pg = sysconf(_SC_PAGESIZE);
+  const size_t guard = pg > 0 ? (size_t)pg : 16384u;
+  uint8_t* stk = mmap(0, stack_size + guard, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   if (stk == MAP_FAILED) die("guest stack");
+  if (mprotect(stk, guard, PROT_NONE)) die("guest stack guard");
   extern char** environ;
   int envc = 0;
   while (environ[envc]) ++envc;
@@ -895,7 +996,7 @@ static void start_guest(int argc, char** argv) {
                              {9, (uint64_t)(uintptr_t)g_img.entry},      /* AT_ENTRY */
                              {0, 0}};
   size_t words = 1 + (size_t)argc + 1 + (size_t)envc + 1 + 2 * (sizeof aux / sizeof aux[0]);
-  uint64_t* sp = (uint64_t*)(stk + stack_size - 4096);
+  uint64_t* sp = (uint64_t*)(stk + guard + stack_size - 4096);
   sp -= words;
   sp = (uint64_t*)((uintptr_t)sp & ~0xfull);
   uint64_t* w = sp;
@@ -907,6 +1008,7 @@ static void start_guest(int argc, char** argv) {
   memcpy(w, aux, sizeof aux);
   slx_auxv = (const uint64_t*)w;
   slx_tcb* t = slx_new_tcb();
+  if (!t) die("guest tcb");
   slx_log("entering guest at %p (tcb %p, stack %p)", g_img.entry, (void*)t, (void*)sp);
   slx_enter_guest(g_img.entry, t, sp);
 }
@@ -930,6 +1032,8 @@ void slx_on_clean_exit(void) {
  *   log=/data/soloist/slx.log       stdout+stderr go here
  *   supervised=1                    wait for slx-sup.elf to attach first */
 #define SLX_DIR "/data/soloist"
+static char g_runtime_log_path[1024] = SLX_DIR "/slx.log";
+#define SLX_LOG_MAX_BYTES (4 * 1024 * 1024)
 static int g_supervised;
 static char** read_conf(int* argc_out) {
   static char* av[64];
@@ -949,7 +1053,27 @@ static char** read_conf(int* argc_out) {
     else if (slx_streq(k, "arg")) { if (ac < 2) ac = 2; av[ac++] = v; }
     else if (slx_streq(k, "env")) { char* e = strchr(v, '='); if (e) { *e = 0; setenv(v, e + 1, 1); } }
     else if (slx_streq(k, "stdin")) { int fd = open(v, O_RDONLY); if (fd >= 0) dup2(fd, 0), close(fd); }
-    else if (slx_streq(k, "log")) { int fd = open(v, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd >= 0) dup2(fd, 1), dup2(fd, 2), close(fd); }
+    else if (slx_streq(k, "log")) {
+      snprintf(g_runtime_log_path, sizeof g_runtime_log_path, "%s", v);
+      char prev[1100];
+      const int n = snprintf(prev, sizeof prev, "%s.1", v);
+      int rotated = 0;
+      struct stat lst;
+      /* Preserve the previous run's log only when it is worth keeping: like
+       * sr-launch's launch.log rotation, a tiny log (<= 512 bytes) must not
+       * overwrite slx.log.1 and lose the previous crash's lines in a fast
+       * crash loop. */
+      if (n > 0 && (size_t)n < sizeof prev && stat(v, &lst) == 0 && lst.st_size > 512) {
+        if (rename(v, prev) == 0) rotated = 1;
+        else fprintf(stderr, "slx: cannot rotate %s to %s: %s\n", v, prev, strerror(errno));
+      }
+      const int fd = open(v, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+      if (fd >= 0) {
+        dup2(fd, 1), dup2(fd, 2);
+        if (fd > 2) close(fd);
+        if (rotated) slx_log("slx: rotated previous log to %s", prev);
+      }
+    }
     else if (slx_streq(k, "supervised")) g_supervised = atoi(v);
   }
   fclose(f);
@@ -1008,12 +1132,332 @@ warn: {
     if (now - last_warn >= 60) { last_warn = now; slx_log("heartbeat: write failed (errno %d)", saved_errno); }
   }
 }
+/* ---- shadow table fill monitor ----
+ * LIVE slots never shrink on munmap/thread exit, but provably
+ * reconstructible implicit normal mutexes are evicted after bounded idle
+ * time and tombstones are compacted in place, so a full probe (ENOSPC
+ * aborts the guest) is delayed. Log the fill every
+ * minute, take a snapshot on demand (touching SLX_DIR/shadow.dump, e.g. over
+ * FTP, writes SLX_DIR/shadow.snap.log), and restart slx before a table is
+ * full. The trigger is file-presence only: the guest installs its own signal
+ * handlers over ours, so SIGUSR1 is not used.
+ * Restart path: the launcher's /data/soloist/hang report must be written by the
+ * bound radio305-core (check_slx_hang sets aside any other writer), so slx
+ * cannot use it. Instead leave slx.pid in place and _exit(0): the launcher
+ * sees a crashed component and starts a fresh slx with empty tables, with
+ * SLX_DIR/shadow-full left behind as the reason. */
+#define SHADOW_FILL_LOG_S 60
+#define SHADOW_RESTART_LIVE 15000u /* 91.6% of 16384 slots in one table */
+
+static atomic_int snapshot_in_progress;
+
+/* Host-only threads have no guest TCB. Block async signals (keeping the
+ * synchronous fault signals for the crash handler re-raised on that thread)
+ * so process-directed SIGTERM/SIGINT/SIGCHLD/SIGALRM are routed by the
+ * kernel to guest threads that have a valid TCB. */
+static void async_signal_set(sigset_t* set) {
+  (void)sigfillset(set);
+  (void)sigdelset(set, SIGSEGV);
+  (void)sigdelset(set, SIGBUS);
+  (void)sigdelset(set, SIGILL);
+  (void)sigdelset(set, SIGFPE);
+  (void)sigdelset(set, SIGABRT);
+  (void)sigdelset(set, SIGTRAP);
+}
+static void block_async_signals(void) {
+  sigset_t set;
+  async_signal_set(&set);
+  (void)pthread_sigmask(SIG_BLOCK, &set, 0);
+}
+
+/* Detached worker: the 1 s watcher tick must never block on file I/O (the
+ * launcher treats a stale heartbeat as a hang after 30 s). The snapshot is
+ * copied under g_shadow_table_mu, formatted and written outside it, then the
+ * trigger file is dropped and the in-progress flag cleared. */
+static void* shadow_snapshot_worker(void* arg) {
+  block_async_signals();
+  (void)arg;
+  const int error = shadow_dump_file(SLX_DIR "/shadow.snap.log");
+  if (error) slx_log("shadow: snap write failed: %s", strerror(error));
+  else slx_log("shadow: snapshot written to " SLX_DIR "/shadow.snap.log");
+  unlink(SLX_DIR "/shadow.dump");
+  atomic_store(&snapshot_in_progress, 0);
+  return 0;
+}
+
+static int parse_number_token(const char* tok, size_t len, long long* out) {
+  if (!len || len > 18) return 0;
+  long long v = 0;
+  for (size_t i = 0; i < len; ++i) {
+    if (tok[i] < '0' || tok[i] > '9') return 0;
+    v = v * 10 + (tok[i] - '0');
+  }
+  *out = v;
+  return 1;
+}
+
+/* slx.id (written by sr-launch): pid=P, comm=C, start_sec=S, start_usec=U in
+ * any order. We only need the identity triple so shadow-full can prove which
+ * bound process asked for the recycle. */
+static int parse_slx_id_text(const char* buf, int* pid_out, long long* sec_out, long long* usec_out) {
+  int pid = -1;
+  long long sec = -1, usec = -1;
+  unsigned seen = 0;
+  const char* p = buf;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (!*p) break;
+    const char* tok = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+    const size_t len = (size_t)(p - tok);
+    const char* eq = memchr(tok, '=', len);
+    if (!eq) continue;
+    const size_t klen = (size_t)(eq - tok);
+    const char* val = eq + 1;
+    const size_t vlen = len - klen - 1;
+    long long num = 0;
+    if (!parse_number_token(val, vlen, &num)) continue;
+    if (klen == 3 && !memcmp(tok, "pid", 3)) {
+      if (num > 0 && num <= 0x7fffffff) { pid = (int)num; seen |= 1; }
+    } else if (klen == 9 && !memcmp(tok, "start_sec", 9)) {
+      sec = num;
+      seen |= 2;
+    } else if (klen == 10 && !memcmp(tok, "start_usec", 10)) {
+      usec = num;
+      seen |= 4;
+    }
+  }
+  if (seen != 7 || pid <= 0 || sec < 0 || usec < 0 || usec >= 1000000) return 0;
+  *pid_out = pid;
+  *sec_out = sec;
+  *usec_out = usec;
+  return 1;
+}
+
+static int read_slx_id(int* pid_out, long long* sec_out, long long* usec_out) {
+  const int fd = open(SLX_DIR "/slx.id", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return 0;
+  char buf[257];
+  const ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  return parse_slx_id_text(buf, pid_out, sec_out, usec_out);
+}
+
+static void shadow_marker(const char* table, uint32_t live, uint32_t slots) {
+  char text[320];
+  int n;
+  int id_pid = 0;
+  long long start_sec = 0, start_usec = 0;
+  if (read_slx_id(&id_pid, &start_sec, &start_usec)) {
+    n = snprintf(text, sizeof text,
+                 "reason=shadow-near-full pid=%d table=%s live=%u slots=%u "
+                 "slx_start_sec=%lld slx_start_usec=%lld\n",
+                 id_pid, table, live, slots, start_sec, start_usec);
+  } else {
+    /* No sr-launch identity yet: pid + table + live + slots (parsable form). */
+    n = snprintf(text, sizeof text,
+                 "reason=shadow-near-full pid=%d table=%s live=%u slots=%u\n",
+                 (int)getpid(), table, live, slots);
+  }
+  if (n <= 0) return;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  const char* tmp = SLX_DIR "/shadow-full.tmp";
+  const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    slx_log("shadow: cannot write " SLX_DIR "/shadow-full.tmp (errno %d)", errno);
+    return;
+  }
+  int werr = 0;
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t w = write(fd, text + off, len - off);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      werr = errno ? errno : EIO;
+      break;
+    }
+    if (w == 0) { werr = EIO; break; }
+    off += (size_t)w;
+  }
+  if (close(fd) != 0 && !werr) werr = errno ? errno : EIO;
+  if (werr) {
+    unlink(tmp);
+    slx_log("shadow: cannot write " SLX_DIR "/shadow-full (errno %d)", werr);
+    return;
+  }
+  if (rename(tmp, SLX_DIR "/shadow-full") != 0) {
+    slx_log("shadow: cannot rename " SLX_DIR "/shadow-full (errno %d)", errno);
+    unlink(tmp);
+  }
+}
+
+static void shadow_monitor(void) {
+  static const char* const names[3] = {"mutex", "cond", "rwlock"};
+  static int restart_marked;
+  static int64_t restart_marked_at;
+  const int64_t now_ms = mono_ms_now();
+
+  /* On-demand snapshot: the trigger file appears (FTP), spawn a short-lived
+   * writer unless one is already running. The watcher itself stays fast. */
+  if (!atomic_load(&snapshot_in_progress) && access(SLX_DIR "/shadow.dump", F_OK) == 0) {
+    shadow_request_dump();
+    if (shadow_take_dump_request()) {
+      atomic_store(&snapshot_in_progress, 1);
+      pthread_t th;
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+      if (pthread_create(&th, &attr, shadow_snapshot_worker, 0) != 0) {
+        atomic_store(&snapshot_in_progress, 0);
+        slx_log("shadow: cannot start snapshot thread");
+      }
+      pthread_attr_destroy(&attr);
+    }
+  }
+
+  /* O(1) snapshot every tick (cheap); the log line every minute, or every
+   * 10 s while TTL debug is active. Every 5 s advance the shadow epoch and,
+   * when the mutex table is getting full, evict bounded idle reconstructible
+   * mutexes and re-snapshot before the restart check. */
+  shadow_fill f[3];
+  static int64_t last_fill_log;
+  static int64_t last_evict_ms;
+  static int fill_logged;
+  const int64_t fill_interval_ms = (int64_t)(slx_debug_active() ? 10 : SHADOW_FILL_LOG_S) * 1000;
+  const int evict_tick = now_ms - last_evict_ms >= 5000;
+  if (evict_tick) {
+    last_evict_ms = now_ms;
+    (void)shadow_advance_epoch();
+  }
+  shadow_fill_snapshot(f);
+  if (evict_tick && f[SHADOW_MUTEX].live >= 8192) {
+    (void)shadow_evict_idle_mutexes(1024, 64, 2);
+    shadow_fill_snapshot(f);
+  }
+  if (!fill_logged || now_ms - last_fill_log >= fill_interval_ms) {
+    fill_logged = 1;
+    last_fill_log = now_ms;
+    slx_log("shadow: fill mutex=%u/%u cond=%u/%u rwlock=%u/%u "
+            "(live/tomb/retire/max_probe/rehashes: mutex %u/%u/%u/%u/%llu,"
+            " cond %u/%u/%u/%u/%llu, rwlock %u/%u/%u/%u/%llu)"
+            " evictable=%u evictions=%llu evict_fails=%llu",
+            f[0].live, f[0].slots, f[1].live, f[1].slots, f[2].live, f[2].slots,
+            f[0].live, f[0].tombstone, f[0].retiring, f[0].max_probe_len,
+            (unsigned long long)f[0].rehashes,
+            f[1].live, f[1].tombstone, f[1].retiring, f[1].max_probe_len,
+            (unsigned long long)f[1].rehashes,
+            f[2].live, f[2].tombstone, f[2].retiring, f[2].max_probe_len,
+            (unsigned long long)f[2].rehashes,
+            f[0].evictable, (unsigned long long)f[0].evictions,
+            (unsigned long long)f[0].evict_fails);
+  }
+
+  /* Restart check every tick, not every minute: at ~80 leaks/min the
+   * 16384-15000 cushion is minutes, so detect within a second. The log line and
+   * marker are written once; an in-flight snapshot gets at most 1 s. */
+  for (int i = 0; i < 3; ++i) {
+    if (f[i].live < SHADOW_RESTART_LIVE) continue;
+    if (!restart_marked) {
+      restart_marked = 1;
+      restart_marked_at = now_ms;
+      slx_log("shadow: preemptive restart requested (table=%s fill=%u/%u)", names[i], f[i].live,
+              f[i].slots);
+      shadow_marker(names[i], f[i].live, f[i].slots);
+    }
+    if (!atomic_load(&snapshot_in_progress) || now_ms - restart_marked_at >= 1000) _exit(0);
+    break;
+  }
+}
+
+/* Runtime cap: keep the self-owned log bounded by rotating to path.1 when it
+ * exceeds SLX_LOG_MAX_BYTES, then reopening path and dup2 onto stdout/stderr
+ * under g_log_mu so no log line interleaves with the fd swap. */
+static void rotate_log_if_needed(void) {
+  struct stat st;
+  if (lstat(g_runtime_log_path, &st) != 0) return;
+  if (st.st_size < (off_t)SLX_LOG_MAX_BYTES) return;
+  char prev[1100];
+  const int n = snprintf(prev, sizeof prev, "%s.1", g_runtime_log_path);
+  if (n <= 0 || (size_t)n >= sizeof prev) return;
+  unlink(prev);
+  if (rename(g_runtime_log_path, prev) != 0) return;
+  const int fd = open(g_runtime_log_path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  pthread_mutex_lock(&g_log_mu);
+  (void)dup2(fd, STDOUT_FILENO);
+  (void)dup2(fd, STDERR_FILENO);
+  pthread_mutex_unlock(&g_log_mu);
+  if (fd > STDERR_FILENO) close(fd); /* dup2 closed the previous stdout/stderr fds */
+}
+
+static int parse_debug_ttl(const char* buf, size_t n) {
+  for (size_t i = 0; i + 4 <= n; ++i) {
+    if (i && buf[i - 1] != ' ' && buf[i - 1] != '\t' && buf[i - 1] != '\n' && buf[i - 1] != '\r')
+      continue;
+    if (memcmp(buf + i, "ttl=", 4) != 0) continue;
+    size_t j = i + 4;
+    long v = 0;
+    size_t digits = 0;
+    while (j < n && buf[j] >= '0' && buf[j] <= '9') {
+      v = v * 10 + (buf[j] - '0');
+      if (v > 100000) return 0;
+      ++j;
+      ++digits;
+    }
+    if (!digits) return 0;
+    if (j < n && buf[j] != ' ' && buf[j] != '\t' && buf[j] != '\n' && buf[j] != '\r' &&
+        buf[j] != '\0')
+      return 0; /* malformed token */
+    if (v < 60 || v > 1800) return 0;
+    return (int)v;
+  }
+  return 0;
+}
+
+static void debug_ttl_tick(void) {
+  const int64_t now_ms = mono_ms_now();
+  const int64_t until = atomic_load(&g_slx_debug_until_ms);
+  if (until != 0 && now_ms >= until) {
+    const int64_t prev = atomic_exchange(&g_slx_debug_until_ms, 0);
+    if (prev != 0) slx_log("debug: TTL debug expired");
+  }
+  const int fd = open(SLX_DIR "/debug.txt", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return;
+  }
+  /* One-shot: consume before parsing; only a successful unlink arms the TTL. */
+  if (unlink(SLX_DIR "/debug.txt") != 0) {
+    close(fd);
+    return;
+  }
+  char buf[257];
+  const ssize_t r = read(fd, buf, 256);
+  close(fd);
+  if (r <= 0) return;
+  buf[r] = 0;
+  const int ttl = parse_debug_ttl(buf, (size_t)r);
+  if (ttl <= 0) {
+    slx_log("debug: ignoring debug.txt (expected ttl=60..1800)");
+    return;
+  }
+  const int64_t new_until = now_ms + (int64_t)ttl * 1000;
+  atomic_store(&g_slx_debug_until_ms, new_until);
+  slx_log("debug: TTL debug enabled for %d s", ttl);
+}
+
 static void* quit_watcher(void* arg) {
+  block_async_signals();
   (void)arg;
   unlink(SLX_DIR "/quit");
   unlink(SLX_DIR "/heartbeat");
   for (;;) {
     heartbeat_write();
+    shadow_monitor();
     sleep(1);
     if (access(SLX_DIR "/quit", F_OK) == 0) {
       unlink(SLX_DIR "/quit");
@@ -1023,15 +1467,26 @@ static void* quit_watcher(void* arg) {
       (void)trace_session_dump(); /* flush in-memory records on clean exit */
       _exit(0);
     }
+    /* Checked after the quit file so an explicit quit always wins. */
+    debug_ttl_tick();
+    rotate_log_if_needed();
   }
   return 0;
 }
 static void start_quit_watcher(void) {
   FILE* p = fopen(SLX_DIR "/slx.pid", "w");
   if (p) fprintf(p, "%d\n", getpid()), fclose(p);
+  /* Block async signals in the parent before pthread_create so quit_watcher
+   * inherits the blocked mask from instruction 0 (no race window); the
+   * block_async_signals() call in the worker stays as defense-in-depth. */
+  sigset_t set, old;
+  async_signal_set(&set);
+  const int masked = (pthread_sigmask(SIG_BLOCK, &set, &old) == 0);
   pthread_t th;
-  pthread_create(&th, 0, quit_watcher, 0);
-  pthread_detach(th);
+  const int r = pthread_create(&th, 0, quit_watcher, 0);
+  if (masked) (void)pthread_sigmask(SIG_SETMASK, &old, 0);
+  if (r == 0) pthread_detach(th);
+  else slx_log("quit watcher: pthread_create failed (%d)", r);
 }
 static void wait_for_supervisor(void) {
   for (int i = 0; i < 150; ++i) {
@@ -1050,8 +1505,10 @@ static int env_truthy(const char* v) {
 }
 
 int main(int argc, char** argv) {
+  (void)signal(SIGPIPE, SIG_IGN);
 #ifdef SLX_PS5
   setvbuf(stdout, 0, _IOLBF, 0);
+  setvbuf(stderr, 0, _IONBF, 0);
   if (argc < 2) {
     char** av = read_conf(&argc);
     if (!av) return 2;
@@ -1059,8 +1516,6 @@ int main(int argc, char** argv) {
     api_key_setup(&argc, &argv);
   }
   snprintf(g_self_dir, sizeof g_self_dir, "%s", SLX_DIR);
-  start_quit_watcher(); /* touch SLX_DIR/quit (e.g. over FTP) to stop */
-  setvbuf(stderr, 0, _IONBF, 0);
 #else
   {
     char full[1024];
@@ -1073,11 +1528,15 @@ int main(int argc, char** argv) {
     }
   }
 #endif
+  slx_verbose = getenv("SLX_VERBOSE") != NULL;
+  log_startup_header();
+#ifdef SLX_PS5
+  start_quit_watcher(); /* touch SLX_DIR/quit (e.g. over FTP) to stop */
+#endif
   if (argc < 2) {
     fprintf(stderr, "usage: slx /path/to/linux-program [args...]\n");
     return 2;
   }
-  slx_verbose = getenv("SLX_VERBOSE") != NULL;
   {
     const char* shadow = getenv("SLX_SHADOW_SYNC");
     const int shadow_set = shadow && *shadow;

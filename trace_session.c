@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #define TRACE_THREADS 128
+#define TRACE_CRASH_MAX_OTHER_RINGS 15
 #define TRACE_DEPTH SLX_SIDE_STACK
 struct trace_thread {
   _Atomic unsigned state; /* 0 unpublished, 1 live, 2 retired */
@@ -132,9 +133,38 @@ static int dump(int crash, int sig, uintptr_t address, uintptr_t context) {
     static const char warning[] = "TRACE1 thread_pool_exhausted\n";
     error = trace_write_bytes(fd, warning, sizeof warning - 1);
   }
-  for (unsigned i = 0; !error && i < TRACE_THREADS; ++i)
-    if (atomic_load_explicit(&threads[i].state, memory_order_acquire))
-      error = trace_ring_dump(&threads[i].ring, fd, i + 1);
+  if (!error && crash) {
+    /* Best-effort bounded crash dump: the crashing thread's ring first, then
+     * at most TRACE_CRASH_MAX_OTHER_RINGS other rings. sr-launch's heartbeat
+     * watchdog is the hard backstop if this fatal-path dump ever stalls. */
+    slx_tcb* cur = slx_cur();
+    trace_thread* self = cur ? cur->trace : 0;
+    int self_i = -1;
+    if (self)
+      for (unsigned i = 0; i < TRACE_THREADS; ++i)
+        if (self == &threads[i]) { self_i = (int)i; break; }
+    unsigned other_dumped = 0;
+    if (self_i >= 0 && atomic_load_explicit(&threads[self_i].state, memory_order_acquire)) {
+      error = trace_ring_dump(&threads[self_i].ring, fd, (uint64_t)self_i + 1);
+    }
+    /* Live rings newest-first, then retired rings newest-first. Cap other
+     * rings independently of whether the self ring was found. */
+    for (int pass = 0; !error && pass < 2; ++pass) {
+      const unsigned want = pass == 0 ? 1u : 2u;
+      for (unsigned n = TRACE_THREADS;
+           !error && n > 0 && other_dumped < (unsigned)TRACE_CRASH_MAX_OTHER_RINGS; --n) {
+        const unsigned i = n - 1;
+        if ((int)i == self_i) continue;
+        if (atomic_load_explicit(&threads[i].state, memory_order_acquire) != want) continue;
+        error = trace_ring_dump(&threads[i].ring, fd, i + 1);
+        ++other_dumped;
+      }
+    }
+  } else if (!error) {
+    for (unsigned i = 0; !error && i < TRACE_THREADS; ++i)
+      if (atomic_load_explicit(&threads[i].state, memory_order_acquire))
+        error = trace_ring_dump(&threads[i].ring, fd, i + 1);
+  }
   if (!error) {
     static const char end[] = "TRACE1 end\n";
     error = trace_write_bytes(fd, end, sizeof end - 1);

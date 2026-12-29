@@ -23,6 +23,8 @@
 #include <sys/umtx.h> /* FreeBSD/PS5 futex backing; absent on glibc hosts */
 #endif
 #include <pwd.h>
+#include <signal.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -77,6 +79,13 @@ int slx_clock_to_host(int c) {
     default: return -1;
   }
 }
+/* Map a host clock id back to the Linux guest clock whose conversion matches. */
+static int guest_clock_from_host(int host_clock) {
+  for (int c = 0; c <= 7; ++c) {
+    if (slx_clock_to_host(c) == host_clock) return c;
+  }
+  return 0; /* CLOCK_REALTIME */
+}
 static int s_clock_gettime(int c, struct timespec* ts) {
   const int h = slx_clock_to_host(c);
   if (h < 0) { errno = EINVAL; return -1; }
@@ -86,7 +95,21 @@ static int s_clock_gettime(int c, struct timespec* ts) {
 /* ------------------------------------------------------------------ syscall() */
 /* SLX_FUTEX_STATS: counters, logged every 5 s, to spot lost wakeups */
 static uint64_t g_fx_wait, g_fx_wait_to, g_fx_timeout, g_fx_wake, g_fx_woken, g_fx_mismatch;
+/* Build the host-thread signal mask: block async signals but keep the
+ * synchronous fault signals unblocked for crash reporting. */
+static void async_signal_set(sigset_t* set) {
+  (void)sigfillset(set);
+  (void)sigdelset(set, SIGSEGV);
+  (void)sigdelset(set, SIGBUS);
+  (void)sigdelset(set, SIGILL);
+  (void)sigdelset(set, SIGFPE);
+  (void)sigdelset(set, SIGABRT);
+  (void)sigdelset(set, SIGTRAP);
+}
 static void* fx_stats(void* a) {
+  sigset_t set;
+  async_signal_set(&set);
+  (void)pthread_sigmask(SIG_BLOCK, &set, 0);
   (void)a;
   for (;;) {
     sleep(5);
@@ -100,7 +123,16 @@ static long futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* 
   static int stats = -1;
   if (stats < 0) {
     stats = getenv("SLX_FUTEX_STATS") != NULL;
-    if (stats) { pthread_t th; pthread_create(&th, 0, fx_stats, 0); pthread_detach(th); }
+    if (stats) {
+      /* Block async signals in the parent around pthread_create so the child
+       * inherits the blocked mask from instruction 0, then restore ours. */
+      sigset_t set, old;
+      async_signal_set(&set);
+      const int masked = (pthread_sigmask(SIG_BLOCK, &set, &old) == 0);
+      pthread_t th;
+      if (pthread_create(&th, 0, fx_stats, 0) == 0) pthread_detach(th);
+      if (masked) (void)pthread_sigmask(SIG_SETMASK, &old, 0);
+    }
   }
   const int cmd = op & 0x7f, realtime = op & 256;
 #if !defined(__FreeBSD__) && !defined(SLX_PS5)
@@ -149,6 +181,7 @@ static long futex(uint32_t* uaddr, int op, uint32_t val, const struct timespec* 
 #endif
 }
 
+struct linux_stat; /* defined in shims_sys.c; only pointers cross here */
 static long s_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
   (void)a6;
   switch (n) {
@@ -164,20 +197,64 @@ static long s_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
     case 228: return s_clock_gettime((int)a1, (struct timespec*)a2);
     case 318: arc4random_buf((void*)a1, (size_t)a2); return a2; /* getrandom */
     case 324: case 334: errno = ENOSYS; return -1;                /* membarrier, rseq: optional */
-    /* plain file calls some code makes through syscall(): reuse the import shims */
-    case 0: return ((long (*)(long, long, long))slx_find_impl("read"))(a1, a2, a3);
-    case 1: return ((long (*)(long, long, long))slx_find_impl("write"))(a1, a2, a3);
-    case 2: return ((long (*)(long, long, long))slx_find_impl("open"))(a1, a2, a3);
-    case 3: return ((long (*)(long))slx_find_impl("close"))(a1);
-    case 4: return ((long (*)(long, long))slx_find_impl("stat"))(a1, a2);
-    case 5: return ((long (*)(long, long))slx_find_impl("fstat"))(a1, a2);
-    case 6: return ((long (*)(long, long))slx_find_impl("lstat"))(a1, a2);
-    case 8: return ((long (*)(long, long, long))slx_find_impl("lseek"))(a1, a2, a3);
-    case 72: return ((long (*)(long, long, long))slx_find_impl("fcntl"))(a1, a2, a3);
-    case 257: { /* Soloist */
-      const long r = ((long (*)(long, long, long, long))slx_find_impl("openat"))(a1, a2, a3, a4);
-      if (r < 0 && slx_verbose) slx_log("raw openat(%d, %s, %#lx) failed: errno %d", (int)a1, (const char*)a2, a3, errno);
-      return r;
+    /* plain file calls some code makes through syscall(): reuse the import shims. Each one
+     * has its real prototype and gets its arguments at their own width; a missing shim is
+     * ENOSYS. The result is promoted to long, so -1 stays -1. */
+    case 0: {
+      ssize_t (*fn)(int, void*, size_t) = (ssize_t (*)(int, void*, size_t))slx_find_impl("read");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((int)a1, (void*)a2, (size_t)a3);
+    }
+    case 1: {
+      ssize_t (*fn)(int, const void*, size_t) = (ssize_t (*)(int, const void*, size_t))slx_find_impl("write");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((int)a1, (const void*)a2, (size_t)a3);
+    }
+    case 2: {
+      int (*fn)(const char*, int, ...) = (int (*)(const char*, int, ...))slx_find_impl("open");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((const char*)a1, (int)a2, (int)a3);
+    }
+    case 3: {
+      int (*fn)(int) = (int (*)(int))slx_find_impl("close");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((int)a1);
+    }
+    case 4: {
+      int (*fn)(const char*, struct linux_stat*) = (int (*)(const char*, struct linux_stat*))slx_find_impl("stat");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((const char*)a1, (struct linux_stat*)a2);
+    }
+    case 5: {
+      int (*fn)(int, struct linux_stat*) = (int (*)(int, struct linux_stat*))slx_find_impl("fstat");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((int)a1, (struct linux_stat*)a2);
+    }
+    case 6: {
+      int (*fn)(const char*, struct linux_stat*) = (int (*)(const char*, struct linux_stat*))slx_find_impl("lstat");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((const char*)a1, (struct linux_stat*)a2);
+    }
+    case 8: {
+      off_t (*fn)(int, off_t, int) = (off_t (*)(int, off_t, int))slx_find_impl("lseek");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((int)a1, (off_t)a2, (int)a3);
+    }
+    case 72: {
+      int (*fn)(int, int, ...) = (int (*)(int, int, ...))slx_find_impl("fcntl");
+      if (!fn) { errno = ENOSYS; return -1; }
+      return (long)fn((int)a1, (int)a2, (long)a3);
+    }
+    case 257: { /* Soloist: openat(dirfd, path, flags, mode) */
+      int (*fn)(int, const char*, int, ...) = (int (*)(int, const char*, int, ...))slx_find_impl("openat");
+      if (!fn) { errno = ENOSYS; return -1; }
+      const int r = fn((int)a1, (const char*)a2, (int)a3, (int)a4);
+      if (r < 0 && slx_verbose) {
+        const int e = errno; /* the log call must not clobber the failure's errno */
+        slx_log("raw openat(%d, %s, %#lx) failed: errno %d", (int)a1, (const char*)a2, a3, e);
+        errno = e;
+      }
+      return (long)r;
     }
     case 217: return slx_getdents64((int)a1, (void*)a2, (size_t)a3);
     default:
@@ -248,6 +325,10 @@ static int s_pthread_mutex_init(pthread_mutex_t* m, const uint32_t* a) {
       kind = *a & MA_TYPE;
       if (*a & (MA_PSHARED | MA_ROBUST)) slx_log("shadow: dropping unsupported attrs");
     }
+    /* A stale implicit normal mutex can share this address after free/reuse.
+     * Destroy it before inserting the explicitly typed mutex below. */
+    const int drc = shadow_destroy(SHADOW_MUTEX, (uintptr_t)m);
+    if (drc != 0 && drc != ENOENT) return LE(drc);
     uint8_t buf[40];
     memset(buf, 0, sizeof buf);
     memcpy(buf + 16, &kind, sizeof kind);
@@ -277,10 +358,11 @@ static int s_pthread_mutex_destroy(pthread_mutex_t* m) {
 }
 
 /* condattr: bits 0..7 Linux clock id + 1, bit 8 pshared */
+static int cond_clock_valid(int c) { return c == 0 || c == 1; } /* CLOCK_REALTIME or CLOCK_MONOTONIC only */
 static int s_pthread_condattr_init(uint32_t* a) { *a = 0; return 0; }
 static int s_pthread_condattr_destroy(uint32_t* a) { (void)a; return 0; }
 static int s_pthread_condattr_setclock(uint32_t* a, int c) {
-  if (slx_clock_to_host(c) < 0) return EINVAL;
+  if (!cond_clock_valid(c)) return EINVAL;
   *a = (*a & ~0xffu) | (uint32_t)(c + 1);
   return 0;
 }
@@ -294,8 +376,16 @@ static int s_pthread_condattr_getclock(const uint32_t* a, int* c) {
  * clock at the end for pthread_cond_clockwait(). */
 #define COND_TAG(c) ((uint32_t*)((uint8_t*)(c) + 40))
 static int s_pthread_cond_init(pthread_cond_t* c, const uint32_t* a) {
-  const int lc = a && (*a & 0xff) ? (int)(*a & 0xff) - 1 : 0;
+  int lc = a && (*a & 0xff) ? (int)(*a & 0xff) - 1 : 0;
+  if (!cond_clock_valid(lc)) return EINVAL;
   if (slx_shadow_sync_enabled) {
+    /* If a LIVE shadow cond already exists at c, keep the guest clock tag
+     * consistent with the host clock it was actually created with instead
+     * of overwriting the tag with a mismatching requested clock. */
+    int host_clock = -1;
+    if (shadow_cond_get_clock(c, &host_clock) == 0 &&
+        slx_clock_to_host(lc) != host_clock)
+      lc = guest_clock_from_host(host_clock);
     /* Pass the decoded guest clock (the getclock value) to shadow_sync
      * via the same tag layout COND_TAG writes below. */
     uint8_t buf[48];
@@ -307,6 +397,11 @@ static int s_pthread_cond_init(pthread_cond_t* c, const uint32_t* a) {
     void* h = shadow_get_or_insert(SHADOW_COND, (uintptr_t)c, buf);
     if (!h) return LE(errno ? errno : ENOMEM);
     shadow_release(SHADOW_COND, (uintptr_t)c, h); /* creation ref: slot stays LIVE */
+    /* Re-check after insert: another thread may have won a create race with
+     * a different clock. The guest tag must match the live host object. */
+    if (shadow_cond_get_clock(c, &host_clock) == 0 &&
+        slx_clock_to_host(lc) != host_clock)
+      lc = guest_clock_from_host(host_clock);
     COND_TAG(c)[0] = 0x51c0u;
     COND_TAG(c)[1] = (uint32_t)lc;
     return 0;
@@ -380,42 +475,76 @@ static void log_cond_timeout(pthread_cond_t* c, int guest_clock, int host_clock,
           deadline ? (long)deadline->tv_sec : 0L, deadline ? (long)deadline->tv_nsec : 0L,
           (long)elapsed_ns, rc);
 }
+/* Overflow-safe (later - earlier) in nanoseconds clamped to int64_t: the
+ * seconds delta is bounded before multiplying by 1e9 so extreme tv_sec
+ * values cannot overflow signed int64. */
+static int64_t timespec_delta_ns_clamped(const struct timespec* later, const struct timespec* earlier) {
+  const int64_t max_s = (INT64_MAX - 999999999ll) / 1000000000ll;
+  const int64_t nsec_diff = (int64_t)later->tv_nsec - (int64_t)earlier->tv_nsec;
+  if (later->tv_sec >= earlier->tv_sec) {
+    const uint64_t ds = (uint64_t)later->tv_sec - (uint64_t)earlier->tv_sec;
+    if (ds > (uint64_t)max_s) return INT64_MAX;
+    return (int64_t)ds * 1000000000ll + nsec_diff;
+  }
+  const uint64_t ds = (uint64_t)earlier->tv_sec - (uint64_t)later->tv_sec;
+  if (ds > (uint64_t)max_s) return INT64_MIN;
+  return -((int64_t)ds * 1000000000ll) + nsec_diff;
+}
 static int s_pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, int clk, const struct timespec* abst) {
   const int own = COND_TAG(c)[0] == 0x51c0u ? (int)COND_TAG(c)[1] : 0;
+  if (!cond_clock_valid(clk) || !cond_clock_valid(own) || !abst ||
+      abst->tv_nsec < 0 || abst->tv_nsec >= 1000000000L)
+    return EINVAL;
+  const int hclk = slx_clock_to_host(clk);
+  const int hown = slx_clock_to_host(own);
+  if (hclk < 0 || hown < 0) return EINVAL;
   if (slx_shadow_sync_enabled) {
     void *sc, *sm;
     const int e = shadow_acquire_cond_mutex(c, m, &sc, &sm);
     if (e) return LE(e);
+    /* Use the live slot's actual host clock: the guest COND_TAG is advisory
+     * and an overwritten tag must never mismatch the host cond. Fall back to
+     * the tag clock only if the slot lookup reports ENOENT. */
+    int target_host = hown;
+    int slot_clock = -1;
+    const int slot_rc = shadow_cond_get_clock(c, &slot_clock);
+    if (slot_rc == 0) target_host = slot_clock;
+    else if (slot_rc != ENOENT) {
+      shadow_release_cond_mutex(c, m, sc, sm);
+      return LE(slot_rc);
+    }
     const struct timespec* wait_t = abst;
     struct timespec now_a, now_b, t;
-    if (clk != own) {
-      clock_gettime(slx_clock_to_host(clk), &now_a);
-      clock_gettime(slx_clock_to_host(own), &now_b);
-      int64_t d = (abst->tv_sec - now_a.tv_sec) * 1000000000ll + (abst->tv_nsec - now_a.tv_nsec);
+    if (hclk != target_host) {
+      if (clock_gettime(hclk, &now_a) != 0 || clock_gettime(target_host, &now_b) != 0) {
+        shadow_release_cond_mutex(c, m, sc, sm);
+        return EINVAL;
+      }
+      int64_t d = timespec_delta_ns_clamped(abst, &now_a);
       if (d < 0) d = 0;
-      int64_t ns = now_b.tv_nsec + d % 1000000000ll;
+      const int64_t ns = (int64_t)now_b.tv_nsec + d % 1000000000ll;
       t.tv_sec = now_b.tv_sec + d / 1000000000ll + ns / 1000000000ll;
-      t.tv_nsec = ns % 1000000000ll;
+      t.tv_nsec = (long)(ns % 1000000000ll);
       wait_t = &t;
     }
-    int host_clock = slx_clock_to_host(own);
-    if (host_clock < 0) host_clock = CLOCK_REALTIME;
     struct timespec entry_ts;
-    clock_gettime(host_clock, &entry_ts);
+    if (clock_gettime(target_host, &entry_ts) != 0) {
+      shadow_release_cond_mutex(c, m, sc, sm);
+      return EINVAL;
+    }
     const int r = pthread_cond_timedwait((pthread_cond_t*)sc, (pthread_mutex_t*)sm, wait_t);
-    if (r == ETIMEDOUT) log_cond_timeout(c, own, host_clock, wait_t, &entry_ts, r);
+    if (r == ETIMEDOUT) log_cond_timeout(c, own, target_host, wait_t, &entry_ts, r);
     shadow_release_cond_mutex(c, m, sc, sm);
     return LE(r);
   }
-  if (clk == own) return LE(pthread_cond_timedwait(c, m, abst));
+  if (hclk == hown) return LE(pthread_cond_timedwait(c, m, abst));
   struct timespec now_a, now_b, t;
-  clock_gettime(slx_clock_to_host(clk), &now_a);
-  clock_gettime(slx_clock_to_host(own), &now_b);
-  int64_t d = (abst->tv_sec - now_a.tv_sec) * 1000000000ll + (abst->tv_nsec - now_a.tv_nsec);
+  if (clock_gettime(hclk, &now_a) != 0 || clock_gettime(hown, &now_b) != 0) return EINVAL;
+  int64_t d = timespec_delta_ns_clamped(abst, &now_a);
   if (d < 0) d = 0;
-  int64_t ns = now_b.tv_nsec + d % 1000000000ll;
+  const int64_t ns = (int64_t)now_b.tv_nsec + d % 1000000000ll;
   t.tv_sec = now_b.tv_sec + d / 1000000000ll + ns / 1000000000ll;
-  t.tv_nsec = ns % 1000000000ll;
+  t.tv_nsec = (long)(ns % 1000000000ll);
   return LE(pthread_cond_timedwait(c, m, &t));
 }
 static int s_pthread_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const struct timespec* t) {
@@ -599,15 +728,26 @@ static int s_pthread_once(int* once, void* fn) {
 
 /* Keys: guest destructors run when a guest thread ends (from our thread wrapper). */
 #define MAX_KEYS 512
+static pthread_mutex_t g_key_mx = PTHREAD_MUTEX_INITIALIZER;
 static void* g_key_dtor[MAX_KEYS];
 static int s_pthread_key_create(pthread_key_t* k, void* dtor) {
+  int over = 0;
+  pthread_mutex_lock(&g_key_mx);
   const int r = pthread_key_create(k, 0);
-  if (!r && *k < MAX_KEYS) g_key_dtor[*k] = dtor;
+  if (!r) {
+    if (*k < MAX_KEYS) g_key_dtor[*k] = dtor;
+    else over = 1;
+  }
+  pthread_mutex_unlock(&g_key_mx);
+  if (over) slx_log("pthread_key_create: key %d >= MAX_KEYS %d; destructor lost", (int)*k, MAX_KEYS);
   return r;
 }
 static int s_pthread_key_delete(pthread_key_t k) {
+  pthread_mutex_lock(&g_key_mx);
   if (k < MAX_KEYS) g_key_dtor[k] = 0;
-  return pthread_key_delete(k);
+  const int r = pthread_key_delete(k);
+  pthread_mutex_unlock(&g_key_mx);
+  return r;
 }
 
 typedef struct tls_dtor { void* fn; void* obj; struct tls_dtor* next; } tls_dtor;
@@ -615,6 +755,7 @@ static __thread tls_dtor* t_dtors;
 static int s___cxa_thread_atexit_impl(void* fn, void* obj, void* dso) {
   (void)dso;
   tls_dtor* d = malloc(sizeof *d);
+  if (!d) { errno = ENOMEM; return -1; }
   d->fn = fn, d->obj = obj, d->next = t_dtors;
   t_dtors = d;
   return 0;
@@ -629,38 +770,150 @@ static void run_thread_dtors(slx_tcb* t) {
   for (int round = 0; round < 4; ++round) {
     int any = 0;
     for (int k = 0; k < MAX_KEYS; ++k) {
-      if (!g_key_dtor[k]) continue;
-      void* v = pthread_getspecific((pthread_key_t)k);
-      if (!v) continue;
-      pthread_setspecific((pthread_key_t)k, 0);
-      slx_call_guest(g_key_dtor[k], t, (uint64_t)(uintptr_t)v, 0, 0, 0);
+      pthread_mutex_lock(&g_key_mx);
+      void* dtor = g_key_dtor[k];
+      void* v = 0;
+      if (dtor) {
+        v = pthread_getspecific((pthread_key_t)k);
+        if (v) pthread_setspecific((pthread_key_t)k, 0);
+      }
+      pthread_mutex_unlock(&g_key_mx);
+      if (!dtor || !v) continue;
+      /* Unlocked first: guest destructors may create or delete keys. */
+      slx_call_guest(dtor, t, (uint64_t)(uintptr_t)v, 0, 0, 0);
       any = 1;
     }
     if (!any) break;
   }
 }
+/* For the built-in mainloop thread (fakepulse): run its guest TLS destructors on the way
+ * out, as thread_main does for guest threads. */
+void slx_run_thread_dtors(void) {
+  slx_tcb* t = slx_cur();
+  if (t) run_thread_dtors(t);
+}
 
-typedef struct { void* fn; void* arg; } thread_start;
+#define THREAD_ALTSTACK_FALLBACK_GUARD 16384u
+#define THREAD_ALTSTACK_MIN_SIZE 65536u
+typedef struct {
+  void* fn;
+  void* arg;
+  pthread_mutex_t ready_mx;
+  pthread_cond_t ready_cv;
+  int ready;
+  int start_err;
+} thread_start;
 static void* thread_main(void* p) {
-  thread_start s = *(thread_start*)p;
-  free(p);
+  thread_start* sp = (thread_start*)p;
+  void* fn = sp->fn;
+  void* arg = sp->arg;
   slx_tcb* t = slx_new_tcb();
-  void* r = (void*)(uintptr_t)slx_call_guest(s.fn, t, (uint64_t)(uintptr_t)s.arg, 0, 0, 0);
+  const int start_err = t ? 0 : EAGAIN;
+  pthread_mutex_lock(&sp->ready_mx);
+  sp->start_err = start_err;
+  sp->ready = 1;
+  pthread_cond_signal(&sp->ready_cv);
+  pthread_mutex_unlock(&sp->ready_mx);
+  if (!t) {
+    slx_log("pthread: no guest TCB available; dropping thread start %p", fn);
+    return 0;
+  }
+  const long ps = sysconf(_SC_PAGESIZE);
+  const size_t guard = (ps > 0) ? (size_t)ps : (size_t)THREAD_ALTSTACK_FALLBACK_GUARD;
+  const size_t min_stk = ((size_t)SIGSTKSZ > (size_t)THREAD_ALTSTACK_MIN_SIZE)
+                             ? (size_t)SIGSTKSZ : (size_t)THREAD_ALTSTACK_MIN_SIZE;
+  const size_t stk_sz = (min_stk + guard - 1u) & ~(guard - 1u);
+  uint8_t* alt_base = 0;
+  void* alt_sp = 0;
+  const size_t alt_len = guard + stk_sz;
+  void* m = mmap(0, alt_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (m != MAP_FAILED) {
+    uint8_t* base = (uint8_t*)m;
+    if (mprotect(base, guard, PROT_NONE) == 0) {
+      stack_t ss;
+      memset(&ss, 0, sizeof ss);
+      ss.ss_sp = base + guard;
+      ss.ss_size = stk_sz;
+      ss.ss_flags = 0;
+      if (sigaltstack(&ss, 0) == 0) {
+        alt_base = base;
+        alt_sp = ss.ss_sp;
+      } else {
+        slx_log("pthread: sigaltstack failed: errno %d", errno);
+        munmap(base, alt_len);
+      }
+    } else {
+      slx_log("pthread: mprotect altstack guard failed: errno %d", errno);
+      munmap(base, alt_len);
+    }
+  } else {
+    slx_log("pthread: mmap altstack failed: errno %d", errno);
+  }
+  void* r = (void*)(uintptr_t)slx_call_guest(fn, t, (uint64_t)(uintptr_t)arg, 0, 0, 0);
   run_thread_dtors(t);
+  if (alt_base) {
+    stack_t cur;
+    int inactive = 0;
+    if (sigaltstack(0, &cur) == 0) {
+      if (cur.ss_sp != alt_sp) {
+        inactive = 1; /* guest replaced or disabled our stack */
+      } else if (cur.ss_flags & SS_DISABLE) {
+        inactive = 1; /* already disabled: ours is inactive */
+      } else {
+        stack_t off;
+        memset(&off, 0, sizeof off);
+        off.ss_flags = SS_DISABLE;
+        if (sigaltstack(&off, 0) == 0) inactive = 1;
+      }
+    }
+    if (inactive) munmap(alt_base, alt_len);
+  }
   slx_free_tcb(t);
   return r;
 }
 static int s_pthread_create(pthread_t* th, const void* attr, void* fn, void* arg) {
   (void)attr; /* Soloist never builds a pthread_attr_t (no pthread_attr_* imports) */
   thread_start* s = malloc(sizeof *s);
-  s->fn = fn, s->arg = arg;
+  if (!s) return ENOMEM;
+  s->fn = fn;
+  s->arg = arg;
+  s->ready = 0;
+  s->start_err = 0;
+  int r = pthread_mutex_init(&s->ready_mx, 0);
+  if (r) { free(s); return LE(r); }
+  r = pthread_cond_init(&s->ready_cv, 0);
+  if (r) {
+    pthread_mutex_destroy(&s->ready_mx);
+    free(s);
+    return LE(r);
+  }
   pthread_attr_t a;
   pthread_attr_init(&a);
   pthread_attr_setstacksize(&a, 8u << 20); /* glibc default */
-  const int r = pthread_create(th, &a, thread_main, s);
+  r = pthread_create(th, &a, thread_main, s);
   pthread_attr_destroy(&a);
-  if (r) free(s);
-  return LE(r);
+  if (r) {
+    pthread_cond_destroy(&s->ready_cv);
+    pthread_mutex_destroy(&s->ready_mx);
+    free(s);
+    return LE(r);
+  }
+  pthread_mutex_lock(&s->ready_mx);
+  while (!s->ready) pthread_cond_wait(&s->ready_cv, &s->ready_mx);
+  const int start_err = s->start_err;
+  pthread_mutex_unlock(&s->ready_mx);
+  if (start_err) {
+    /* Not detached: the caller has not received the id yet. */
+    (void)pthread_join(*th, 0);
+    pthread_cond_destroy(&s->ready_cv);
+    pthread_mutex_destroy(&s->ready_mx);
+    free(s);
+    return LE(start_err);
+  }
+  pthread_cond_destroy(&s->ready_cv);
+  pthread_mutex_destroy(&s->ready_mx);
+  free(s);
+  return 0;
 }
 static int s_pthread_getschedparam(pthread_t th, int* policy, struct sched_param* sp) {
   const int r = pthread_getschedparam(th, policy, sp);
@@ -783,6 +1036,7 @@ static long long s___isoc23_strtoll(const char* s, char** e, int b) { return str
 static unsigned long s___isoc23_strtoul(const char* s, char** e, int b) { return strtoul(s, e, b); }
 static unsigned long long s___isoc23_strtoull(const char* s, char** e, int b) { return strtoull(s, e, b); }
 static void s___assert_fail(const char* a, const char* file, unsigned line, const char* fn) {
+  trace_session_crash(SIGABRT, 0, 0);
   slx_log("guest assertion failed: %s (%s:%u %s)", a, file, line, fn);
   _exit(134);
 }
@@ -941,7 +1195,7 @@ static int s_uname(struct linux_utsname* u) {
   snprintf(u->sysname, 65, "Linux");
   snprintf(u->nodename, 65, "%s", h.nodename);
   snprintf(u->release, 65, "6.1.0");
-  snprintf(u->version, 65, "slx on %s %s", h.sysname, h.release);
+  snprintf(u->version, 65, "slx on %.24s %.30s", h.sysname, h.release);
   snprintf(u->machine, 65, "x86_64");
   return 0;
 }

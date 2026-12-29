@@ -19,6 +19,7 @@ static uint64_t now_ns(void) {
 void slx_pre_call(void) {
   atomic_fetch_add_explicit(&slx_hb_tick, 1, memory_order_relaxed);  /* guest-progress heartbeat */
   slx_tcb* t = slx_cur();
+  if (!t) __builtin_trap();
   if (slx_slow_ns > 0) t->call_start_ns = now_ns();
   errno = slx_errno_to_host(t->guest_errno);
   uint64_t caller = t->depth && t->depth <= SLX_SIDE_STACK ? t->side[t->depth - 1] : 0;
@@ -26,6 +27,7 @@ void slx_pre_call(void) {
 }
 slx_tcb* slx_post_call(uint64_t rax) {
   slx_tcb* t = slx_cur();
+  if (!t) __builtin_trap();
   const int e = errno;
   t->guest_errno = slx_errno_to_linux(e);
   if (slx_slow_ns > 0 && t->call_start_ns) {

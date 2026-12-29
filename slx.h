@@ -83,6 +83,7 @@ void slx_pre_call(void);
 slx_tcb* slx_post_call(uint64_t value);
 const char* slx_self_dir(void); /* directory of the slx executable */
 void slx_on_clean_exit(void);   /* the guest exited normally: drop the PID file */
+void slx_run_thread_dtors(void);
 uint64_t slx_host_fsbase(void);
 uint64_t slx_raw_get_fs(void); /* live %fs base via a direct sysarch call */
 uint64_t slx_call_guest(void* fn, void* tcb, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
